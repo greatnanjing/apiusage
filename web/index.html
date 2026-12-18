@@ -61,7 +61,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .detail-item.cp-item .dv.ok{color:#4caf50}
 .detail-item.cp-item .dv.warn{color:#ff9800}
 .detail-item.cp-item .dv.high{color:#f44336}
-.detail-item.cp-item .dt{color:#aaa}
+.detail-item.cp-item .dt{color:#aaa;white-space:nowrap}
 .card-btns button{border:none;padding:5px 10px;border-radius:3px;font-size:15px;cursor:pointer;white-space:nowrap}
 .card-btns button:active{opacity:.8}
 .btn-refresh{background:#f0f0f0;color:#555}
@@ -167,7 +167,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
         <span class="modal-title">批量导入配置</span>
         <button class="btn-close" onclick="closePanel('importModal')">✕</button>
       </div>
-      <div class="import-hint">修改 apiKey 后粘贴完整的 JSON</div>
+      <div class="import-hint">导入按 uid 更新已有实例、追加新实例；apiKey 为空的条目跳过</div>
       <div style="display:flex;gap:8px;margin:0 18px">
         <button class="btn-tmpl" onclick="loadTemplate()">📋 加载预置模板</button>
         <button class="btn-clear" onclick="clearImport()">🗑 清除</button>
@@ -194,8 +194,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
       <label class="edit-label" for="editKeyInput">API KEY</label>
       <input id="editKeyInput" placeholder="sk-...">
       <div id="editKeyHint" class="add-key-hint" style="display:none">手机号+PIN 自动登录（需代理）；或只填 access_token</div>
-      <label class="edit-label" for="editSecretInput" id="editSecretLabel" style="display:none">API Secret（仅讯飞需要）</label>
-      <input id="editSecretInput" placeholder="讯飞 API Secret" style="display:none">
       <div class="modal-footer" style="padding:12px 0 0;border:none">
         <button class="btn-cancel" onclick="closePanel('editModal')">取消</button>
         <button class="btn-confirm" onclick="saveEdit()">保存</button>
@@ -214,7 +212,7 @@ var TEMPLATES = [
   {id:'zhipu',name:'智谱 / GLM',apiKey:'',endpoint:'https://bigmodel.cn/api/biz/account/query-customer-account-report',method:'GET',authType:'bearer',responseMapping:{balancePath:'data.balance',availableBalancePath:'data.availableBalance',rechargePath:'data.rechargeAmount',giftPath:'data.giveAmount',creditPath:'data.creditBalance'}},
   {id:'minimax',name:'MiniMax',apiKey:'',endpoint:'https://www.minimaxi.com/account/query_balance',method:'GET',authType:'bearer',responseMapping:{balancePath:'available_amount',cashPath:'cash_balance',voucherPath:'voucher_balance',creditPath:'credit_balance',owedPath:'owed_amount'}},
   {id:'volcengine',name:'火山引擎 / 豆包',apiKey:'',endpoint:'https://ark.cn-beijing.volces.com/api/v3/balance',method:'GET',authType:'bearer',responseMapping:{balancePath:'result.balance',currencyPath:'result.currency'}},
-  {id:'iflytek',name:'讯飞星辰',apiKey:'',apiSecret:'',endpoint:'https://spark-api-open.xf-yun.com/v1/user/balance',method:'GET',authType:'bearer',responseMapping:{balancePath:'data.balance',usedPath:'data.used',totalPath:'data.total'}},
+  {id:'iflytek',name:'讯飞星辰',apiKey:'',endpoint:'https://spark-api-open.xf-yun.com/v1/user/balance',method:'GET',authType:'bearer',responseMapping:{balancePath:'data.balance',usedPath:'data.used',totalPath:'data.total'}},
   // 商汤 SenseNova：apiKey 填登录后的 access_token（JWT，3小时有效）。
   // access_token 登录 platform.sensenova.cn 后从浏览器 localStorage 的 access_token 项复制。
   // account_id 从 JWT payload 的 ext.tenant_id 解码得到，无需用户手填。
@@ -278,13 +276,33 @@ function load() {
     if (!p.uid) { p.uid = p.id || ('p_' + Date.now() + '_' + i); p.tid = p.id || p.uid }
     else if (!p.tid) p.tid = p.id || p.uid
     if (p.account === undefined) p.account = ''
+    // 旧版导入可能把不是字符串的 apiKey 存进来（会让页面崩溃），统一成字符串
+    p.apiKey = asText(p.apiKey)
+    delete p.apiSecret  // 从未参与过请求，字段已移除，顺手清掉旧数据里的残留
     p.id = p.uid  // 兼容现有代码用 p.id
   }
   for (var j = 0; j < cards.length; j++) {
     if (!cards[j].uid) cards[j].uid = cards[j].id
     cards[j].id = cards[j].uid
+    if (cards[j].codingPlan) cards[j].codingPlan = normalizeCp(cards[j].codingPlan)
   }
 }
+
+// 兼容旧版快照：旧版 Coding Plan 把「已用百分比」存在 pct 里，这里换算成剩余百分比 remain
+function normalizeCp(cp) {
+  var windows = ['fiveHour', 'weekly']
+  for (var i = 0; i < windows.length; i++) {
+    var w = cp[windows[i]]
+    if (!w) continue
+    if (w.remain === undefined && w.pct !== undefined) w.remain = clampRemain(100 - (Number(w.pct) || 0))
+    delete w.pct
+    delete w.remaining  // 旧版算死的剩余时间文字
+  }
+  return cp
+}
+function clampRemain(v) { return Math.min(100, Math.max(0, v)) }
+// 统一成字符串：null / undefined 视为空串
+function asText(v) { return v == null ? '' : String(v) }
 
 // ==================== Render ====================
 function renderAll() {
@@ -308,20 +326,13 @@ function renderAll() {
       return '<span class="detail-item"><span class="dl">' + esc(r.label) + '</span> <span class="dv">' + esc(r.value) + '</span></span>'
     })
 
-    // 智谱 Coding Plan 用量单独一行显示
+    // 智谱 Coding Plan：5 小时 / 7 天窗口的剩余百分比 + 距重置剩余时间
     var cpRow = ''
     if (c.codingPlan) {
-      var cp = c.codingPlan
       var cpItems = []
-      if (cp.fiveHour) {
-        var cls5 = cp.fiveHour.pct <= 50 ? 'ok' : cp.fiveHour.pct <= 80 ? 'warn' : 'high'
-        cpItems.push('<span class="detail-item cp-item"><span class="dl">5小时:</span> <span class="dv ' + cls5 + '">' + Math.round(cp.fiveHour.pct) + '%</span>' + (cp.fiveHour.remaining ? ' <span class="dt">◷' + esc(cp.fiveHour.remaining) + '</span>' : '') + '</span>')
-      }
-      if (cp.weekly) {
-        var cls7 = cp.weekly.pct <= 50 ? 'ok' : cp.weekly.pct <= 80 ? 'warn' : 'high'
-        cpItems.push('<span class="detail-item cp-item"><span class="dl">7天:</span> <span class="dv ' + cls7 + '">' + Math.round(cp.weekly.pct) + '%</span>' + (cp.weekly.remaining ? ' <span class="dt">◷' + esc(cp.weekly.remaining) + '</span>' : '') + '</span>')
-      }
-      if (cpItems.length) cpRow = cpItems.join('')
+      if (hasRemain(c.codingPlan.fiveHour)) cpItems.push(cpItemHtml('5小时', c.codingPlan.fiveHour))
+      if (hasRemain(c.codingPlan.weekly)) cpItems.push(cpItemHtml('7天', c.codingPlan.weekly))
+      cpRow = cpItems.join('')
     }
 
     // 商汤各模型 5 小时窗口剩余百分比
@@ -453,10 +464,34 @@ function timeAgo(ts) {
   if (diff < 86400000) return Math.floor(diff / 3600000) + '小时前'
   return Math.floor(diff / 86400000) + '天前'
 }
-function updateTimeAgoTexts() {
-  var els = document.querySelectorAll('[data-last-update]')
-  for (var i = 0; i < els.length; i++) {
-    els[i].textContent = timeAgo(parseInt(els[i].getAttribute('data-last-update'), 10))
+
+// 一行 Coding Plan 用量：标签 + 剩余百分比（按剩余量着色）+ 距重置剩余时间
+function cpItemHtml(label, w) {
+  // 颜色按显示出来的数字（四舍五入后）分档，和用户看到的百分比对得上
+  var shown = Math.round(w.remain)
+  var cls = shown >= 50 ? 'ok' : shown >= 20 ? 'warn' : 'high'
+  return '<span class="detail-item cp-item"><span class="dl">' + label + '剩余:</span> <span class="dv ' + cls + '">' + shown + '%</span>' +
+    (w.resetAt ? ' <span class="dt" data-reset-at="' + w.resetAt + '">' + resetText(w.resetAt) + '</span>' : '') + '</span>'
+}
+// 窗口数据里要有可显示的剩余百分比（残缺的旧数据不显示这一行）
+function hasRemain(w) { return !!w && typeof w.remain === 'number' && isFinite(w.remain) }
+
+// 距重置剩余时间的文案，按当前时间算；已过重置时间的窗口等下次刷新才会拿到新数据
+function resetText(resetAt) {
+  var ms = resetAt - Date.now()
+  if (ms < 60000) return '◷即将重置'   // 最后 1 分钟不再显示「0m后重置」
+  return '◷' + formatRemaining(ms) + '后重置'
+}
+
+// 相对时间（卡片更新时间、距重置剩余时间）每分钟流动一次：只改文本，不重渲染卡片（避免打断拖拽、重置滚动）
+function updateRelativeTimes() {
+  var updated = document.querySelectorAll('[data-last-update]')
+  for (var i = 0; i < updated.length; i++) {
+    updated[i].textContent = timeAgo(parseInt(updated[i].getAttribute('data-last-update'), 10))
+  }
+  var resets = document.querySelectorAll('[data-reset-at]')
+  for (var j = 0; j < resets.length; j++) {
+    resets[j].textContent = resetText(parseInt(resets[j].getAttribute('data-reset-at'), 10))
   }
 }
 
@@ -563,27 +598,32 @@ function queryZhipuCodingPlan(card) {
   })
 }
 
+/**
+ * 解析智谱 Coding Plan 用量。
+ * 接口 data.limits 的条目里 percentage 是「已用」百分比、nextResetTime 是重置时刻（毫秒时间戳），
+ * 这里换算成卡片要显示的「剩余百分比 + 距重置剩余时间」。
+ * type 为 TOKENS_LIMIT（正式包 token 配额）或 CREDIT_LIMIT（GLM-7days-trial 等体验包 credit 配额）：
+ * unit===3 → 5 小时窗口，unit===6 → 7 天窗口；同窗口两类并存时 TOKENS_LIMIT 优先。
+ * @returns {null | {fiveHour?: {remain, resetAt}, weekly?: {remain, resetAt}}}
+ */
 function parseZhipuCpData(json) {
   if (!json.success || !json.data || !json.data.limits) return null
   var limits = json.data.limits
   var result = {}
   for (var i = 0; i < limits.length; i++) {
     var item = limits[i]
-    // TOKENS_LIMIT：正式包 token 配额；CREDIT_LIMIT：GLM-7days-trial 等体验包 credit 配额
     var isTokens = item.type === 'TOKENS_LIMIT'
     var isCredit = item.type === 'CREDIT_LIMIT'
     if (!isTokens && !isCredit) continue
-    var pct = Number(item.percentage) || 0
-    var remaining = ''
+    var window = { remain: clampRemain(100 - (Number(item.percentage) || 0)), resetAt: 0 }
     if (item.nextResetTime) {
-      var resetMs = Number(item.nextResetTime)
-      if (resetMs < 1e12) resetMs *= 1000 // 秒 → 毫秒
-      remaining = formatRemaining(resetMs - Date.now())
+      window.resetAt = Number(item.nextResetTime)
+      if (window.resetAt < 1e12) window.resetAt *= 1000 // 秒 → 毫秒
     }
     if (item.unit === 3) {
-      if (isTokens || !result.fiveHour) result.fiveHour = { pct: pct, remaining: remaining }
+      if (isTokens || !result.fiveHour) result.fiveHour = window
     } else if (item.unit === 6) {
-      if (isTokens || !result.weekly) result.weekly = { pct: pct, remaining: remaining }
+      if (isTokens || !result.weekly) result.weekly = window
     }
   }
   return result
@@ -743,7 +783,6 @@ function openAdd() {
         (t.id === 'sensenova' ? '<input id="account-' + t.id + '" placeholder="账户（手机号，自动登录）">' : '') +
         '<input id="key-' + t.id + '" placeholder="' + (t.id === 'sensenova' ? 'PIN 或 access_token' : 'API KEY') + '">' +
         (t.id === 'sensenova' ? '<div class="add-key-hint">填手机号+PIN 自动登录（需代理）；或只填 access_token</div>' : '') +
-        (t.authType === 'hmac' ? '<input id="secret-' + t.id + '" placeholder="API Secret">' : '') +
       '</div></div>'
   }).join('')
   document.getElementById('addModal').classList.remove('hidden')
@@ -787,7 +826,6 @@ function confirmAdd() {
     copy.endpoint = (document.getElementById('endpoint-' + tid) || {}).value.trim() || tpl.endpoint
     copy.apiKey = key
     copy.account = (document.getElementById('account-' + tid) || {}).value ? document.getElementById('account-' + tid).value.trim() : ''
-    copy.apiSecret = (document.getElementById('secret-' + tid) || {}).value || ''
     copy.id = copy.uid
     providers.push(copy)
     added = true
@@ -832,7 +870,6 @@ function exportCurrentConfig() {
         endpoint: p.endpoint,
         apiKey: p.apiKey,
         account: p.account || '',
-        apiSecret: p.apiSecret || '',
         method: p.method, authType: p.authType, responseMapping: p.responseMapping
       })
       seenTids[p.tid || p.id] = true
@@ -860,16 +897,23 @@ function confirmImport() {
     data.providers.forEach(function(imp) {
       var tpl = TEMPLATES.find(function(t) { return t.id === imp.id })
       if (!tpl) return
-      var copy = JSON.parse(JSON.stringify(tpl))
-      copy.uid = imp.uid || ('p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8))
-      copy.tid = imp.id
-      copy.name = imp.name || tpl.name
-      copy.endpoint = imp.endpoint || tpl.endpoint
-      copy.apiKey = imp.apiKey || ''
-      copy.account = imp.account || ''
-      copy.apiSecret = imp.apiSecret || ''
-      copy.id = copy.uid
-      providers.push(copy)
+      // uid 已存在的同模板实例原地更新，否则追加为新实例
+      var inst = (imp.uid && providers.find(function(p) { return p.uid === imp.uid && p.tid === imp.id })) || null
+      if (!inst) {
+        // 没填 apiKey 的新条目（预置的空模板）不新增，避免累积一堆未启用的实例
+        if (!asText(imp.apiKey).trim()) return
+        inst = JSON.parse(JSON.stringify(tpl))
+        inst.uid = (!imp.uid || providers.some(function(p) { return p.uid === imp.uid })) ? ('p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)) : imp.uid
+        inst.id = inst.uid
+        providers.push(inst)
+      }
+      inst.tid = imp.id
+      // 条目里写了的字段以导入内容为准，没写的保持原值（新实例即模板默认值）；
+      // apiKey / account 统一成字符串（手改 JSON 时写成数字很常见，原样存进去会让页面崩溃）
+      if (imp.name) inst.name = imp.name
+      if (imp.endpoint) inst.endpoint = imp.endpoint
+      if (imp.apiKey !== undefined) inst.apiKey = asText(imp.apiKey)
+      if (imp.account !== undefined) inst.account = asText(imp.account)
     })
 
     save(); closePanel('importModal'); refreshAll()
@@ -900,16 +944,6 @@ function editOne(id) {
   epInput.style.display = hideEp ? 'none' : 'block'
   document.getElementById('editKeyHint').style.display = hideEp ? 'block' : 'none'
   document.getElementById('editModal').classList.remove('hidden')
-
-  var secretLabel = document.getElementById('editSecretLabel')
-  if (p.authType === 'hmac') {
-    secretLabel.style.display = 'block'
-    document.getElementById('editSecretInput').style.display = 'block'
-    document.getElementById('editSecretInput').value = p.apiSecret || ''
-  } else {
-    secretLabel.style.display = 'none'
-    document.getElementById('editSecretInput').style.display = 'none'
-  }
 }
 
 function saveEdit() {
@@ -920,7 +954,6 @@ function saveEdit() {
   p.apiKey = document.getElementById('editKeyInput').value.trim()
   var accInput = document.getElementById('editAccountInput')
   if (accInput) p.account = accInput.value.trim()
-  p.apiSecret = document.getElementById('editSecretInput').value.trim()
   // 同步更新当前卡片名称，避免刷新前仍显示旧名
   for (var i = 0; i < cards.length; i++) {
     if (cards[i].uid === editProvId || cards[i].id === editProvId) { cards[i].name = p.name; break }
@@ -945,8 +978,8 @@ document.addEventListener('DOMContentLoaded', function() {
   loadCardOrder()
   if (cards.length) renderAll()
 
-  // 相对时间每分钟自动流动（只更新文本，不重渲染卡片，避免打断拖拽）
-  setInterval(updateTimeAgoTexts, 60000)
+  // 相对时间（卡片更新时间、Coding Plan 距重置剩余时间）每分钟自动流动（只更新文本，不重渲染卡片，避免打断拖拽）
+  setInterval(updateRelativeTimes, 60000)
 
   // 先探测代理是否可用（静态部署时自动走直连）。
   // 仅首次无快照时自动刷新兜底；有快照则显示上次数据与其真实更新时间

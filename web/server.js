@@ -1,11 +1,25 @@
 // Tiny proxy to bypass CORS for AI API providers
+//
+// 按「本机 / 局域网自用」设计，有三条约定：
+//   1. 只服务本服务自己的页面：带外站 Origin 的请求一律 403，也不返回任何跨域许可头
+//   2. 只转发到公网地址：不转发到本机 / 内网（含域名解析到内网的情况），避免被当作跳板
+//   3. 可选访问令牌：设置环境变量 PROXY_TOKEN 后，其它设备需先用
+//      http://<地址>:<端口>/?token=<令牌> 打开一次，换取 cookie 后才能访问
 const http = require('http')
 const https = require('https')
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const dns = require('dns')
+const net = require('net')
 
 const PORT = process.env.PORT || 3456
+// 可选访问令牌，只用字母、数字、下划线和连字符（它会放在地址栏的 ?token= 里，
+// 其它字符可能被地址编码改写，导致设了令牌却永远换不到 cookie）。
+// 不设置时不启用，局域网内的任何设备都能访问
+const TOKEN = process.env.PROXY_TOKEN || ''
+const TOKEN_COOKIE = 'apiusage_token'
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]+$/
 
 // MIME types for static files
 const MIME = {
@@ -18,17 +32,107 @@ const MIME = {
   '.css': 'text/css'
 }
 
-// Proxy endpoint: /api/proxy?url=ENCODED_URL
-function proxyRequest(req, res) {
-  const url = new URL(req.url, 'http://localhost')
-  const target = url.searchParams.get('url')
-  if (!target) {
-    res.writeHead(400)
-    return res.end('Missing url param')
-  }
+function sendJson(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(payload))
+}
 
-  const targetUrl = new URL(target)
-  const client = targetUrl.protocol === 'https:' ? https : http
+// 只服务本服务自己的页面：带 Origin 的请求，其 Origin 必须就是本服务的地址
+// （浏览器里其它网站的页面发来的请求都带 Origin；页面导航、同源 GET、curl 不带）
+function isSameOrigin(req) {
+  const origin = req.headers.origin
+  if (!origin) return true
+  let host
+  try { host = new URL(origin).host } catch (e) { return false }
+  return host === req.headers.host
+}
+
+// 定长比较，不通过响应时间泄露令牌内容
+function sameSecret(a, b) {
+  return crypto.timingSafeEqual(
+    crypto.createHash('sha256').update(String(a)).digest(),
+    crypto.createHash('sha256').update(String(b)).digest()
+  )
+}
+
+function hasTokenCookie(req) {
+  const cookies = String(req.headers.cookie || '').split(';')
+  for (const part of cookies) {
+    const eq = part.indexOf('=')
+    if (part.slice(0, eq).trim() !== TOKEN_COOKIE) continue
+    try {
+      const value = decodeURIComponent(part.slice(eq + 1).trim())
+      if (value && sameSecret(value, TOKEN)) return true
+    } catch (e) {}
+  }
+  return false
+}
+
+// 是否允许把请求转发到这个地址：本机、内网、链路本地、组播等都不是本代理该去的地方
+function isPublicIp(ip) {
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number)
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127 || p[0] >= 224) return false   // 0.0.0.0/8、10.0.0.0/8、127.0.0.0/8、组播 / 保留
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return false                  // 100.64.0.0/10 运营商级 NAT
+    if (p[0] === 169 && p[1] === 254) return false                                // 169.254.0.0/16 链路本地
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return false                    // 172.16.0.0/12 私有
+    if (p[0] === 192 && (p[1] === 168 || (p[1] === 0 && (p[2] === 0 || p[2] === 2)))) return false   // 192.168.0.0/16 私有、192.0.0.0/24、192.0.2.0/24
+    // 198.18.0.0/15 不拦：Clash / mihomo 等 TUN「fake-ip」模式下所有域名都被解析到这个网段，拦了供应商请求会全部失败
+    if (p[0] === 198 && p[1] === 51 && p[2] === 100) return false                 // 198.51.100.0/24
+    if (p[0] === 203 && p[1] === 0 && p[2] === 113) return false                  // 203.0.113.0/24
+    return true
+  }
+  if (net.isIPv6(ip)) {
+    const v = ip.toLowerCase()
+    // ::ffff:a.b.c.d / ::ffff:7f00:1 这类 IPv4 映射地址，按其中的 IPv4 判定
+    const mapped = v.match(/^::ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
+    if (mapped) {
+      if (mapped[1]) return isPublicIp(mapped.slice(1, 5).join('.'))
+      const hi = parseInt(mapped[5], 16), lo = parseInt(mapped[6], 16)
+      return isPublicIp([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'))
+    }
+    // 只放行全球单播 2000::/3（回环、唯一本地 fc00::/7、链路本地 fe80::/10、组播都不在其中）；
+    // 2002::/16 是 6to4，地址里嵌着 IPv4，一并排除
+    return /^[23]/.test(v) && !/^2002:/.test(v)
+  }
+  return false
+}
+
+// 建立连接那一刻才解析目标域名，解析结果里有禁用网段就拒绝连接
+// （不是"先解析检查、再连接"，否则两次解析之间可能被换成内网地址）
+function publicOnlyLookup(hostname, options, callback) {
+  dns.lookup(hostname, options, function (err, address, family) {
+    if (err) return callback(err)
+    // options.all 为 true 时 dns.lookup 返回地址数组 [{address, family}]，否则返回单个 address
+    const list = Array.isArray(address) ? address : [{ address: address }]
+    const blocked = list.some(function (a) { return !isPublicIp(a.address) })
+    if (blocked) {
+      const e = new Error('目标地址不在允许访问的范围内')
+      e.code = 'ERR_BLOCKED_TARGET'
+      return callback(e)
+    }
+    callback(null, address, family)
+  })
+}
+
+// Proxy endpoint: /api/proxy?url=ENCODED_URL
+function proxyRequest(req, res, url) {
+  const target = url.searchParams.get('url')
+  if (!target) return sendJson(res, 400, { error: 'missing_url', message: 'Missing url param' })
+
+  let targetUrl
+  try {
+    targetUrl = new URL(target)
+  } catch (e) {
+    return sendJson(res, 400, { error: 'invalid_url', message: '无效的目标地址' })
+  }
+  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+    return sendJson(res, 400, { error: 'invalid_url', message: '目标地址只支持 http / https' })
+  }
+  const blockedMessage = { error: 'blocked_target', message: '不允许访问本机 / 内网地址' }
+  // 目标直接写成 IP 时不会经过域名解析（lookup），在这里单独判定
+  const literalHost = targetUrl.hostname.replace(/^\[|\]$/g, '')
+  if (net.isIP(literalHost) && !isPublicIp(literalHost)) return sendJson(res, 403, blockedMessage)
 
   const headers = {}
   // Forward auth header
@@ -47,34 +151,44 @@ function proxyRequest(req, res) {
   headers['Accept'] = 'application/json'
   headers['User-Agent'] = 'apiusage-pwa/1.0'
 
+  // 每个请求只回一次响应：超时处理里销毁上游请求后还会再触发一次 error 事件，
+  // 那时响应已经发出，再写响应头会让进程崩溃
+  let responded = false
+  function respond(status, body) {
+    if (responded) return
+    responded = true
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(body)
+  }
+
+  const client = targetUrl.protocol === 'https:' ? https : http
   const proxy = client.request({
     hostname: targetUrl.hostname,
     port: targetUrl.port,
     path: targetUrl.pathname + targetUrl.search,
     method: req.method || 'GET',
     headers: headers,
-    timeout: 15000
+    timeout: 15000,
+    lookup: publicOnlyLookup
   }, function (proxyRes) {
+    // 按 utf8 解码：多字节字符可能跨 TCP 分段到达，逐段转字符串会把字截坏
+    proxyRes.setEncoding('utf8')
     let body = ''
     proxyRes.on('data', function (chunk) { body += chunk })
-    proxyRes.on('end', function () {
-      res.writeHead(proxyRes.statusCode, {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': '*'
-      })
-      res.end(body)
-    })
+    proxyRes.on('end', function () { respond(proxyRes.statusCode, body) })
+    // 上游没发完就断开时，请求上不会触发 error / timeout 事件，不处理的话浏览器会一直等
+    function onAborted() { respond(502, JSON.stringify({ error: 'upstream_aborted', message: '上游连接中断' })) }
+    proxyRes.on('aborted', onAborted)
+    proxyRes.on('close', function () { if (!proxyRes.complete) onAborted() })
   })
 
   proxy.on('error', function (e) {
-    res.writeHead(502)
-    res.end(JSON.stringify({ error: 'proxy_error', message: e.message }))
+    if (e.code === 'ERR_BLOCKED_TARGET') return respond(403, JSON.stringify(blockedMessage))
+    respond(502, JSON.stringify({ error: 'proxy_error', message: e.message }))
   })
   proxy.on('timeout', function () {
     proxy.destroy()
-    res.writeHead(504)
-    res.end(JSON.stringify({ error: 'timeout', message: '请求超时' }))
+    respond(504, JSON.stringify({ error: 'timeout', message: '请求超时' }))
   })
   proxy.end()
 }
@@ -110,9 +224,21 @@ function snReq(url, cookieJar, headers, method, body) {
     const r = https.request(opts, res => {
       const sc = res.headers['set-cookie']
       if (sc) for (const c of sc) { const m = c.match(/^([^=]+)=([^;]*)/); if (m) cookieJar[m[1].trim()] = m[2] }
+      // 上游没发完就断开时，请求上不会触发 error / timeout 事件，不处理的话浏览器会一直等
+      function onAborted() { reject(new Error('商汤服务连接中断')) }
+      res.on('aborted', onAborted)
+      res.on('close', function () { if (!res.complete) onAborted() })
+      // 按 utf8 解码：多字节字符（如中文错误信息）可能跨 TCP 分段到达，逐段转字符串会把字截坏
+      res.setEncoding('utf8')
       let d = ''; res.on('data', c => d += c); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: d }))
     })
     r.on('error', reject)
+    // 商汤的服务不响应时不能一直挂着（与代理的 15s 一致）
+    r.on('timeout', function () {
+      r.destroy()
+      reject(new Error('连接商汤服务超时'))
+    })
+    r.setTimeout(15000)
     if (body) r.write(body)
     r.end()
   })
@@ -171,21 +297,17 @@ async function senseNovaLogin(username, password) {
 // /api/sensenova/login  POST {username, password} → {access_token, tenant_id, exp}
 function senseNovaLoginHandler(req, res) {
   let body = ''
+  // 按 utf8 解码：请求体里的多字节字符（如中文用户名）可能跨 TCP 分段到达，逐段转字符串会把字截坏
+  req.setEncoding('utf8')
   req.on('data', c => body += c)
   req.on('end', async () => {
-    const corsHead = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' }
     try {
       const data = JSON.parse(body || '{}')
-      if (!data.username || !data.password) {
-        res.writeHead(400, corsHead)
-        return res.end(JSON.stringify({ error: 'missing_username_or_password' }))
-      }
+      if (!data.username || !data.password) return sendJson(res, 400, { error: 'missing_username_or_password' })
       const r = await senseNovaLogin(data.username, data.password)
-      res.writeHead(200, corsHead)
-      res.end(JSON.stringify({ access_token: r.token, tenant_id: r.tenantId, exp: r.exp }))
+      sendJson(res, 200, { access_token: r.token, tenant_id: r.tenantId, exp: r.exp })
     } catch (e) {
-      res.writeHead(502, corsHead)
-      res.end(JSON.stringify({ error: 'login_failed', message: e.message }))
+      sendJson(res, 502, { error: 'login_failed', message: e.message })
     }
   })
 }
@@ -215,36 +337,59 @@ function serveStatic(req, res) {
 }
 
 const server = http.createServer(function (req, res) {
-  // Handle OPTIONS (CORS preflight)
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': '*'
+  let url
+  try {
+    url = new URL(req.url, 'http://localhost')
+  } catch (e) {
+    return sendJson(res, 400, { error: 'bad_request' })
+  }
+
+  // 只服务本服务自己的页面：外站页面发来的请求一律拒绝，也不返回任何跨域许可头
+  if (!isSameOrigin(req)) return sendJson(res, 403, { error: 'forbidden_origin' })
+
+  // 用地址里的 token 换取 cookie，再跳回不带 token 的同一地址（token 不会留在地址栏和历史记录里）
+  if (TOKEN && url.searchParams.has('token')) {
+    if (!sameSecret(url.searchParams.get('token'), TOKEN)) return sendJson(res, 401, { error: 'bad_token', message: '令牌不正确' })
+    url.searchParams.delete('token')
+    res.writeHead(302, {
+      'Set-Cookie': TOKEN_COOKIE + '=' + encodeURIComponent(TOKEN) + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000',
+      'Location': url.pathname + (url.searchParams.toString() ? '?' + url.searchParams.toString() : ''),
+      'Cache-Control': 'no-store'
     })
     return res.end()
   }
 
-  if (req.url.startsWith('/api/sensenova/login')) {
-    return senseNovaLoginHandler(req, res)
+  if (TOKEN && !hasTokenCookie(req)) {
+    return sendJson(res, 401, { error: 'token_required', message: '本服务已启用访问令牌：请在地址后加上 ?token=你的令牌 再打开' })
   }
-  if (req.url.startsWith('/api/proxy')) {
-    return proxyRequest(req, res)
-  }
+
+  if (url.pathname === '/api/sensenova/login') return senseNovaLoginHandler(req, res)
+  if (url.pathname === '/api/proxy') return proxyRequest(req, res, url)
 
   serveStatic(req, res)
 })
 
-server.listen(PORT, function () {
-  console.log('API 用量 PWA 服务已启动: http://localhost:' + PORT)
-  // Print LAN IP
-  const os = require('os')
-  const ifaces = os.networkInterfaces()
-  for (const name of Object.keys(ifaces)) {
-    for (const iface of ifaces[name]) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        console.log('局域网地址: http://' + iface.address + ':' + PORT)
+// 直接运行（node web/server.js）时才监听端口；被 require 时只导出，供测试使用
+if (require.main === module) {
+  // 令牌含无法在地址栏原样传递的字符时直接报错退出，而不是启动后所有请求都 401、让人摸不着头脑
+  if (TOKEN && !TOKEN_PATTERN.test(TOKEN)) {
+    console.error('PROXY_TOKEN 只能包含字母、数字、下划线和连字符（它会通过 ?token= 传递），请更换后重新启动')
+    process.exit(1)
+  }
+  server.listen(PORT, function () {
+    console.log('API 用量 PWA 服务已启动: http://localhost:' + PORT)
+    if (TOKEN) console.log('已启用访问令牌（PROXY_TOKEN）：其它设备需用 http://<地址>:' + PORT + '/?token=<令牌> 打开一次')
+    // Print LAN IP
+    const os = require('os')
+    const ifaces = os.networkInterfaces()
+    for (const name of Object.keys(ifaces)) {
+      for (const iface of ifaces[name]) {
+        if (iface.family === 'IPv4' && !iface.internal) {
+          console.log('局域网地址: http://' + iface.address + ':' + PORT)
+        }
       }
     }
-  }
-})
+  })
+}
+
+module.exports = { server, proxyRequest, isPublicIp, publicOnlyLookup }
