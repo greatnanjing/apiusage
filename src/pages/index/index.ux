@@ -736,13 +736,11 @@ export default {
         card.sensenovaModels = []
         var pcts = result.pools.filter(function (pool) { return hasRemain(pool.fiveHour) })
           .map(function (pool) { return Math.round(pool.fiveHour.remain) })
+        card.balanceText = ''  // 汇总行不需要：各池 5h/7d 余量在详情里逐行展示
         if (pcts.length) {
           var minPct = Math.min.apply(null, pcts)
-          card.balanceText = result.pools.length + ' 个池·5h 最低 ' + minPct + '%'
           card.status = minPct < 20 ? 'low' : 'ok'
           card.statusLabel = STATUS_MAP[card.status] || '未知'
-        } else {
-          card.balanceText = result.pools.length + ' 个池'
         }
       } else {
         // 旧版 coding-plan 套餐回退：各模型 5 小时窗口余量
@@ -753,7 +751,7 @@ export default {
         })
         if (card.sensenovaModels.length) {
           var minPct2 = Math.min.apply(null, models.map(function (m) { return m.pct }))
-          card.balanceText = card.sensenovaModels.length + ' 个模型·最低 ' + minPct2 + '%'
+          card.balanceText = ''  // 汇总行不需要：各模型余量在详情里逐行展示
           card.status = minPct2 < 20 ? 'low' : 'ok'
           card.statusLabel = STATUS_MAP[card.status] || '未知'
         }

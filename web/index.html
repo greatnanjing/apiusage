@@ -46,7 +46,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .card-main{display:flex;align-items:center;gap:8px}
 .card-body{flex:1;min-width:0}
 .card-name-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.card-name{font-size:18px;font-weight:700;color:#1a1a1a}
+.card-name{font-size:18px;font-weight:700;color:#1a1a1a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-status{font-size:14px}
 .status-ok{color:#4caf50}.status-low{color:#ff9800}.status-exhausted{color:#f44336}.status-unknown{color:#999}.status-error{color:#f44336}
 .card-balance{font-size:19px;font-weight:700;color:#1a1a1a;white-space:nowrap}
@@ -55,6 +55,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .card-row2{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px;padding-left:26px}
 .card-row2-detail{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:2px 14px}
 .card-btns{display:flex;gap:4px;flex-shrink:0;align-items:flex-start}
+/* 窄屏（手机）：卡名+状态独占第一行，更新时间与按钮折到第二行——
+   否则按钮占掉大半宽度，长卡名（如「商汤 SenseNova-138xxxx」）会被挤成好几行 */
+@media (max-width:620px){
+  .card-main{flex-wrap:wrap}
+  /* body 的 basis 必须占满把手之外的整行，否则它 basis:0、按钮仍和它挤同一行 */
+  .card-body{flex-basis:calc(100% - 34px)}
+  .card-update{order:3;margin-left:auto}
+  .card-btns{order:4}
+}
 .detail-item{font-size:17px;color:#888}
 .detail-item .dl{color:#888}.detail-item .dv{color:#555;font-weight:500}.detail-item .dv.ok{color:#4caf50}.detail-item .dv.warn{color:#ff9800}.detail-item .dv.high{color:#f44336}
 .detail-item.cp-item .dv{font-weight:600}
@@ -409,7 +418,7 @@ function renderAll() {
           '<div class="card-name-row">' +
             '<span class="card-name">' + esc(c.name) + '</span>' +
             '<span class="card-status ' + statusCls + '">' + (c.statusLabel || '') + '</span>' +
-            '<span class="card-balance">' + esc(c.balanceText || '—') + '</span>' +
+            (c.balanceText ? '<span class="card-balance">' + esc(c.balanceText) + '</span>' : '') +
           '</div>' +
         '</div>' +
         (c.lastUpdate ? '<span class="card-update" data-last-update="' + esc(c.lastUpdate) + '">' + timeAgo(c.lastUpdate) + '</span>' : '') +
@@ -827,7 +836,7 @@ function querySenseNovaUsage(card) {
                 card.sensenovaModels = parseSenseNovaData(uj, modelList)
                 if (card.sensenovaModels.length) {
                   var minPct = Math.min.apply(null, card.sensenovaModels.map(function(m) { return m.pct }))
-                  card.balanceText = card.sensenovaModels.length + ' 个模型·最低 ' + minPct + '%'
+                  card.balanceText = ''  // 汇总行不需要：各模型余量在详情里逐行展示
                   card.status = minPct < 20 ? 'low' : 'ok'
                   card.statusLabel = STATUS_MAP[card.status]
                 }
@@ -853,19 +862,17 @@ function querySenseNovaUsage(card) {
   })
 }
 
-// 新版套餐数据落到卡片：按池显示，取 5 小时窗口的最低余量做卡片状态
+// 新版套餐数据落到卡片：按池显示，取 5 小时窗口的最低余量做卡片状态（不显示汇总行）
 function applySenseNovaPools(card, pools) {
   card.sensenovaPools = pools
   card.sensenovaModels = null  // 新版数据已包含模型列表，清掉旧版残留
+  card.balanceText = ''  // 汇总行不需要：各池 5h/7d 余量在详情里逐行展示
   var pcts = pools.filter(function(pool) { return hasRemain(pool.fiveHour) })
     .map(function(pool) { return Math.round(pool.fiveHour.remain) })
   if (pcts.length) {
     var minPct = Math.min.apply(null, pcts)
-    card.balanceText = pools.length + ' 个池·5h 最低 ' + minPct + '%'
     card.status = minPct < 20 ? 'low' : 'ok'
     card.statusLabel = STATUS_MAP[card.status]
-  } else {
-    card.balanceText = pools.length + ' 个池'
   }
 }
 
@@ -1225,7 +1232,7 @@ document.addEventListener('DOMContentLoaded', function() {
   // 带 ?v= 版本号绕过 GitHub Pages 对 sw.js 的 max-age=600 缓存，
   // 确保 sw.js 改动后浏览器能立即检测更新（改 sw.js 时同步递增此版本号）
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js?v=8').then(function(reg) {
+    navigator.serviceWorker.register('sw.js?v=9').then(function(reg) {
       reg.update()  // 每次加载主动触发 SW 更新检查，及时拿到新版
     }).catch(function() {})
     // 页面加载时若已被 SW 控制，则监听新 SW 接管并自动刷新，

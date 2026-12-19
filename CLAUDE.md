@@ -71,6 +71,8 @@ node web/server.js   # 启动 3456 端口：静态托管 web/ + /api/proxy 代�
 
 **池名单独一行当标题，窗口行不带池名前缀**：池名本身要 170~208px（「通用积分池」5 个汉字、「Flash-Lite积分池」更长），跟「剩余 % ◷倒计时」挤在一行在手机上必然折行。所以每个池先输出一行池名标题（web `.detail-item.pool-head` 用 `width:100%` 在 flex-wrap 里强制换行；快应用是 `snRows` 里 `headCls:'detail-head'` 的行），下面才是「5小时剩余:」「7天剩余:」「模型(N):」。web 端 `.pool-head .dl` 加粗变色，快应用 `.detail-head .detail-label`。另外卡片上的 刷新/编辑/删除 三个按钮都在 `card-main` 那一排——第二排详情区曾要跟按钮抢宽度（只剩 224px），整行放不下。
 
+**商汤卡片不显示汇总行，窄屏卡名独占一行**：商汤的 `balanceText` 恒为空（「N 个池·5h 最低 X%」这类汇总曾和详情行重复，已去掉；`status`/`statusLabel` 仍按 5h 最低余量算），web 渲染时 `balanceText` 为空就不输出 `.card-balance` span。另外窄屏（≤620px）下卡名+状态独占第一行、更新时间与按钮折到第二行（`.card-main` flex-wrap + `.card-body{flex-basis:calc(100% - 34px)}`——body 的 basis 必须占满把手之外的整行，basis:0 的话按钮仍会和它挤同一行），否则长卡名（如「商汤 SenseNova-138xxxx」）在手机上会被按钮挤成好几行。
+
 **通用积分池是超集，模型归「覆盖它的最小池」**：实测通用池把 Flash-Lite 积分池的模型也列进自己的 `model_ids`（2026-12-19 通用池 12 个，Flash-Lite 积分池只覆盖 `sensenova-6.8-flash-lite` 这 1 个），直接取交集会把 `sensenova-6.8-flash-lite` 同时挂在两个池下。所以每个模型只归到**覆盖它的最小池**（`model_ids` 数量最少的池），覆盖范围相同的池都显示、不丢信息；这样 `sensenova-6.8-flash-lite` 只出现在 Flash-Lite 积分池那一行。两端一致（web `renderCard` 的商汤分支 / 快应用 `_applySenseNovaFields`）。web 端 `snFetchModelList`/`parseSenseNovaModelList`（渲染在 `renderCard` 的商汤分支），快应用端 `fetchSenseNovaUsage(account, apiKey, skKey)` 返回 `{pools, models, usages, availableModels}` + `parser.js` `parseSenseNovaModelList`（渲染在 `_applySenseNovaFields`）。
 
 **智谱 Coding Plan 的两个窗口**（5 小时 / 7 天）两边都解析成 `{ fiveHour: { remain, resetAt }, weekly: { remain, resetAt } }`：`remain` 是**剩余**百分比（= 100 − 接口返回的已用 `percentage`，夹在 0–100 之间），`resetAt` 是重置时间戳（毫秒）。卡片每个窗口显示一行，如「5小时剩余: 65%  ◷4h12m后重置」「7天剩余: 38%  ◷3d4h后重置」。几条展示规则两端一致：
