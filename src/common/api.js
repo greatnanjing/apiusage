@@ -1,5 +1,5 @@
 import fetch from '@system.fetch'
-import { decodeJwtTenantId } from './parser.js'
+import { decodeJwtTenantId, parseSenseNovaPoolData, parseSenseNovaModelList } from './parser.js'
 
 // 默认超时 10 秒
 const DEFAULT_TIMEOUT = 10000
@@ -111,6 +111,10 @@ export function fetchZhipuCodingPlan(apiKey) {
 
 const SENSENOVA_MODELS_URL = 'https://platform.sensenova.cn/lite/console/v1/models'
 const SENSENOVA_USAGE_URL = 'https://platform.sensenova.cn/lite/console/v1/user/coding-plan/usages'
+const SENSENOVA_POOL_URL = 'https://platform.sensenova.cn/lite/console/v1/tokenplan/pool-usage'
+// 官方「查询模型列表」端点：列出当前可用的模型。只认 sk- API Key，
+// OAuth2 access_token(JWT) 会返回 401 Forbidden（与积分池的 model_ids 不是一回事）
+const SENSENOVA_MODEL_LIST_URL = 'https://token.sensenova.cn/v1/models'
 
 function snFetch(url, token) {
   return new Promise((resolve, reject) => {
@@ -136,25 +140,40 @@ function snFetch(url, token) {
 }
 
 /**
- * 查询商汤各模型 5 小时窗口余量。快应用无 CORS，直连 platform.sensenova.cn。
- * apiKey 填 access_token(JWT)；account_id 从 token 解码，先调 models 拿列表，再调 coding-plan/usages 拿余量。
+ * 查询商汤各模型余量。快应用无 CORS，直连 platform.sensenova.cn。
+ * apiKey 填 access_token(JWT)；account_id 从 token 解码。
+ * 新版套餐（tokenplan）一次请求拿到积分池（含池内模型与 5h/7d 窗口余量）；
+ * pool-usage 失败（旧套餐账号 404 等）或无池时回退旧 coding-plan 流程（models + usages）。
+ * skKey（可选）填 sk- API Key 时额外查官方「查询模型列表」端点，拿当前可用模型（availableModels）。
  * @param {string} apiKey - 商汤 access_token
- * @returns {Promise<{models: string[], usages: Object}>}
+ * @param {string} skKey - 可选，sk- API Key（用于查官方可用模型列表）
+ * @returns {Promise<{pools: Array, models: string[], usages: Object|null, availableModels: Array|null}>}
  */
-export function fetchSenseNovaUsage(account, apiKey) {
+export function fetchSenseNovaUsage(account, apiKey, skKey) {
   const acc = (account || '').trim()
   const token = (apiKey || '').trim()
   // 快应用无 server.js 代理，不支持 account(手机号)+PIN 自动登录，仅手动 access_token
   if (acc) return Promise.reject(new Error('快应用不支持自动登录，请填 access_token'))
   const tenantId = decodeJwtTenantId(token)
   if (!tenantId) return Promise.reject(new Error('token 格式无效'))
-  return snFetch(SENSENOVA_MODELS_URL, token).then(function (mj) {
-    const modelList = (mj && mj.models) || []
-    if (!modelList.length) return { models: [], usages: null }
-    const qs = modelList.map(function (m) { return 'model_ids=' + encodeURIComponent(m) }).join('&')
-    const usageUrl = SENSENOVA_USAGE_URL + '?account_id=' + tenantId + '&' + qs
-    return snFetch(usageUrl, token).then(function (uj) {
-      return { models: modelList, usages: uj }
+  // pool-usage 请求失败不直接报错，回退旧 coding-plan 流程
+  const usagePromise = snFetch(SENSENOVA_POOL_URL, token).catch(() => null).then(pj => {
+    const pools = parseSenseNovaPoolData(pj)
+    if (pools.length) return { pools: pools, models: [], usages: null }
+    return snFetch(SENSENOVA_MODELS_URL, token).then(mj => {
+      const modelList = (mj && mj.models) || []
+      if (!modelList.length) return { pools: [], models: [], usages: null }
+      const qs = modelList.map(m => 'model_ids=' + encodeURIComponent(m)).join('&')
+      const usageUrl = SENSENOVA_USAGE_URL + '?account_id=' + tenantId + '&' + qs
+      return snFetch(usageUrl, token).then(uj => ({ pools: [], models: modelList, usages: uj }))
     })
+  })
+  const sk = (skKey || '').trim()
+  // 可用模型：未填 skKey 或请求失败都返回 null，不影响积分池数据（与 web 版一致）
+  return usagePromise.then(usage => {
+    if (!sk) return { pools: usage.pools, models: usage.models, usages: usage.usages, availableModels: null }
+    return snFetch(SENSENOVA_MODEL_LIST_URL, sk)
+      .then(mj => ({ pools: usage.pools, models: usage.models, usages: usage.usages, availableModels: parseSenseNovaModelList(mj) }))
+      .catch(() => ({ pools: usage.pools, models: usage.models, usages: usage.usages, availableModels: null }))
   })
 }

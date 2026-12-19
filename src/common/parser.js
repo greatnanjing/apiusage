@@ -94,17 +94,17 @@ export function formatForDisplay(parsed) {
 }
 
 /**
- * 解析智谱 Coding Plan 用量数据（与 web 版 parseZhipuCpData 一致）
+ * 解析智谱 Coding Plan 用量（与 web 版 parseZhipuCpData 一致）
  *
- * 接口返回的 data.limits 中：
- *   type === 'TOKENS_LIMIT'（正式包 token 配额）或
- *   type === 'CREDIT_LIMIT'（GLM-7days-trial 等体验包 credit 配额）的条目：
- *     unit === 3 -> 5 小时窗口用量（fiveHour）
- *     unit === 6 -> 7 天窗口用量（weekly）
+ * 接口 data.limits 的条目里 percentage 是「已用」百分比、nextResetTime 是重置时刻（毫秒时间戳），
+ * 这里换算成卡片要显示的「剩余百分比 remain + 距重置剩余时间 resetAt」。type 为
+ * TOKENS_LIMIT（正式包 token 配额）或 CREDIT_LIMIT（GLM-7days-trial 等体验包 credit 配额）：
+ *     unit === 3 -> 5 小时窗口（fiveHour）
+ *     unit === 6 -> 7 天窗口（weekly）
  * 同窗口两类并存时 TOKENS_LIMIT 优先，CREDIT_LIMIT 仅在槽位为空时填入。
  *
  * @param {Object} json - 智谱 Coding Plan 接口的原始 JSON
- * @returns {null | {fiveHour?: {pct, remaining}, weekly?: {pct, remaining}}}
+ * @returns {null | {fiveHour?: {remain, resetAt}, weekly?: {remain, resetAt}}}
  */
 export function parseZhipuCpData(json) {
   if (!json || !json.success || !json.data || !json.data.limits) return null
@@ -116,17 +116,15 @@ export function parseZhipuCpData(json) {
     const isTokens = item.type === 'TOKENS_LIMIT'
     const isCredit = item.type === 'CREDIT_LIMIT'
     if (!isTokens && !isCredit) continue
-    const pct = Number(item.percentage) || 0
-    let remaining = ''
+    const slot = { remain: clampRemain(100 - (Number(item.percentage) || 0)), resetAt: 0 }
     if (item.nextResetTime) {
-      let resetMs = Number(item.nextResetTime)
-      if (resetMs < 1e12) resetMs *= 1000 // 秒 → 毫秒
-      remaining = formatRemaining(resetMs - Date.now())
+      slot.resetAt = Number(item.nextResetTime)
+      if (slot.resetAt < 1e12) slot.resetAt *= 1000 // 秒 → 毫秒
     }
     if (item.unit === 3) {
-      if (isTokens || !result.fiveHour) result.fiveHour = { pct: pct, remaining: remaining }
+      if (isTokens || !result.fiveHour) result.fiveHour = slot
     } else if (item.unit === 6) {
-      if (isTokens || !result.weekly) result.weekly = { pct: pct, remaining: remaining }
+      if (isTokens || !result.weekly) result.weekly = slot
     }
   }
   return result
@@ -142,6 +140,42 @@ export function parseSenseNovaData(json, modelList) {
   return modelList.map(function (name) {
     return { name: name, pct: Math.round((Number(map[name]) || 0) * 100) / 100 }
   }).sort(function (a, b) { return a.pct - b.pct })
+}
+
+// 新版套餐（tokenplan）：pool-usage 响应 → [{name, modelIds, fiveHour:{remain,resetAt}, weekly:{remain,resetAt}}]（与 web 版一致）
+export function parseSenseNovaPoolData(json) {
+  const pools = (json && json.pools) || []
+  return pools.map(function (p) {
+    return {
+      name: p.name || String(p.id || '积分池'),
+      modelIds: (p.model_ids || []).slice(),
+      fiveHour: snPoolWindow(p.window_5h),
+      weekly: snPoolWindow(p.window_7d)
+    }
+  })
+}
+
+// 窗口字段是字符串形式的数字（"120000"），reset_at 为秒级时间戳，统一成与智谱 CP 一致的毫秒
+function snPoolWindow(w) {
+  if (!w) return null
+  const limit = Number(w.limit)
+  const remaining = Number(w.remaining)
+  if (!isFinite(limit) || limit <= 0 || !isFinite(remaining)) return null
+  let resetAt = Number(w.reset_at) || 0
+  if (resetAt && resetAt < 1e12) resetAt *= 1000
+  return { remain: clampRemain(Math.round(remaining / limit * 10000) / 100), resetAt: resetAt }
+}
+
+// 商汤官方「查询模型列表」响应（{data:[{id,...}]}）→ 当前可用模型 id 数组；
+// 与积分池的 model_ids 不同：这里不含已下线模型。返回 null 表示没拿到（与 web 版一致）
+export function parseSenseNovaModelList(json) {
+  if (!json || !Array.isArray(json.data)) return null
+  const ids = []
+  for (let i = 0; i < json.data.length; i++) {
+    const id = json.data[i] && json.data[i].id
+    if (id) ids.push(String(id))
+  }
+  return ids.length ? ids : null
 }
 
 /**
@@ -189,4 +223,47 @@ export function formatRemaining(ms) {
   if (days > 0) return days + 'd' + (hours > 0 ? hours + 'h' : '')
   if (hours > 0) return hours + 'h' + (mins > 0 ? mins + 'm' : '')
   return mins + 'm'
+}
+
+function clampRemain(v) { return Math.min(100, Math.max(0, v)) }
+
+/**
+ * 兼容旧版快照：旧版 Coding Plan 把「已用百分比」存在 pct 里、算死的剩余时间文字存在 remaining 里，
+ * 这里换算成现在的 remain（剩余百分比）。已是新格式的数据原样返回（与 web 版 normalizeCp 一致）
+ */
+export function normalizeCodingPlan(cp) {
+  if (!cp) return cp
+  const windows = ['fiveHour', 'weekly']
+  for (let i = 0; i < windows.length; i++) {
+    const w = cp[windows[i]]
+    if (!w) continue
+    if (w.remain === undefined && w.pct !== undefined) w.remain = clampRemain(100 - (Number(w.pct) || 0))
+    delete w.pct
+    delete w.remaining
+  }
+  return cp
+}
+
+/**
+ * 倒计时的两段文案（与 web 版 resetNumText 一致）：只有数字部分（num）着色，
+ * ◷ 图标和「后重置」（tail）保持默认色。已过重置时间的窗口等下次刷新才会拿到新数据；
+ * 没有重置时间（resetAt 为 0）返回空串；不足 1 分钟显示「即将重置」且 tail 为空（不出现「0m后重置」）。
+ */
+export function resetTimeParts(resetAt) {
+  if (!resetAt) return { num: '', tail: '' }
+  const ms = resetAt - Date.now()
+  if (ms < 60000) return { num: '即将重置', tail: '' }
+  return { num: formatRemaining(ms), tail: '后重置' }
+}
+
+/**
+ * 卡片更新时间的相对文案（与 web 版 timeAgo 一致）：
+ * <1 分钟「刚刚」，<1 小时「X分钟前」，<24 小时「X小时前」，其余「X天前」
+ */
+export function timeAgo(ts) {
+  const diff = Date.now() - ts
+  if (diff < 60000) return '刚刚'
+  if (diff < 3600000) return Math.floor(diff / 60000) + '分钟前'
+  if (diff < 86400000) return Math.floor(diff / 3600000) + '小时前'
+  return Math.floor(diff / 86400000) + '天前'
 }

@@ -42,22 +42,41 @@
             <text class="card-name">{{ card.name }}</text>
             <text class="card-status status-{{ card.status }}">{{ card.statusLabel }}</text>
           </div>
-          <text class="card-balance">{{ card.balanceText }}</text>
+          <div class="card-right">
+            <text class="card-balance">{{ card.balanceText }}</text>
+            <text class="card-update" show="{{ card.lastUpdate > 0 }}">{{ card.updateText }}</text>
+          </div>
         </div>
         <div class="card-detail" show="{{ card.expanded }}">
-          <!-- 智谱 Coding Plan 用量（与 web 版一致） -->
+          <!-- 智谱 Coding Plan：5 小时 / 7 天窗口的剩余百分比 + 距重置剩余时间（与 web 版一致） -->
           <div class="detail-row" show="{{ card.cp5Show }}">
-            <text class="detail-label">Coding Plan 5小时:</text>
-            <text class="detail-value {{ card.cp5Cls }}">{{ card.cp5Text }}</text>
+            <text class="detail-label">Coding Plan 5小时剩余:</text>
+            <div class="detail-cp">
+              <text class="detail-value {{ card.cp5Cls }}">{{ card.cp5Text }}</text>
+              <!-- 只有倒计时数字着色，◷ 图标和「后重置」用默认色 -->
+              <text class="detail-reset">◷</text>
+              <text class="detail-time {{ card.cp5TimeCls }}">{{ card.cp5Time }}</text>
+              <text class="detail-time">{{ card.cp5Tail }}</text>
+            </div>
           </div>
           <div class="detail-row" show="{{ card.cp7Show }}">
-            <text class="detail-label">Coding Plan 7天:</text>
-            <text class="detail-value {{ card.cp7Cls }}">{{ card.cp7Text }}</text>
+            <text class="detail-label">Coding Plan 7天剩余:</text>
+            <div class="detail-cp">
+              <text class="detail-value {{ card.cp7Cls }}">{{ card.cp7Text }}</text>
+              <text class="detail-reset">◷</text>
+              <text class="detail-time {{ card.cp7TimeCls }}">{{ card.cp7Time }}</text>
+              <text class="detail-time">{{ card.cp7Tail }}</text>
+            </div>
           </div>
-          <!-- 商汤各模型 5 小时窗口余量（与 web 版 sensenovaModels 一致） -->
-          <div class="detail-row" for="m in card.sensenovaModels">
-            <text class="detail-label">{{ m.name }}:</text>
-            <text class="detail-value {{ m.cls }}">{{ m.pct }}%</text>
+          <!-- 商汤：新版套餐按积分池显示 5h/7d 窗口 + 模型列表，旧版回退各模型 5 小时余量（与 web 版一致） -->
+          <div class="detail-row {{ row.headCls }}" for="row in card.snRows">
+            <text class="detail-label">{{ row.label }}</text>
+            <div class="detail-cp">
+              <text class="detail-value {{ row.cls }}">{{ row.text }}</text>
+              <text class="detail-reset" show="{{ row.time }}">◷</text>
+              <text class="detail-time {{ row.timeCls }}">{{ row.time }}</text>
+              <text class="detail-time" show="{{ row.tail }}">{{ row.tail }}</text>
+            </div>
           </div>
           <div class="detail-row" for="row in card.extraRows">
             <text class="detail-label">{{ row.label }}</text>
@@ -93,8 +112,7 @@
               <input class="add-input" placeholder="API 地址" value="{{ tpl.endpoint }}" onchange="onAddEndpointChange"></input>
               <input class="add-input" placeholder="账户（手机号）" show="{{ tpl.isSensenova }}" value="{{ tpl.account }}" onchange="onAddAccountChange"></input>
               <input class="add-input" placeholder="API KEY / PIN" value="{{ tpl.key }}" onchange="onAddKeyChange"></input>
-              <input class="add-input" placeholder="API Secret"
-                     show="{{ tpl.isHmac }}" value="{{ tpl.secret }}" onchange="onAddSecretChange"></input>
+              <input class="add-input" placeholder="sk- Key（可选，官方可用模型）" show="{{ tpl.isSensenova }}" value="{{ tpl.skKey }}" onchange="onAddSkKeyChange"></input>
             </div>
           </div>
         </div>
@@ -112,7 +130,7 @@
           <text class="modal-title">批量导入配置</text>
           <div class="btn-close" @click="showImportPanel = false"><text class="close-text">✕</text></div>
         </div>
-        <text class="hint">修改 apiKey 后粘贴完整的 JSON</text>
+        <text class="hint">导入按 uid 更新已有实例、追加新实例；apiKey 为空的条目跳过</text>
         <div class="btn-tmpl" @click="loadTemplate"><text class="btn-tmpl-text">📋 加载预置模板</text></div>
         <textarea class="import-textarea" onchange="onImportTextChange">{{ importText }}</textarea>
         <text class="error-text" show="{{ importError }}">{{ importError }}</text>
@@ -130,9 +148,8 @@
         <input class="modal-input" placeholder="名称" value="{{ editName }}" onchange="onEditNameChg"></input>
         <input class="modal-input" placeholder="API 地址" value="{{ editEndpoint }}" onchange="onEditEndpointChg" show="{{ !editHideEndpoint }}"></input>
         <input class="modal-input" placeholder="账户（手机号）" value="{{ editAccount }}" onchange="onEditAccountChg" show="{{ editShowAccount }}"></input>
+        <input class="modal-input" placeholder="sk- Key（可选，官方可用模型）" value="{{ editSkKey }}" onchange="onEditSkKeyChg" show="{{ editShowAccount }}"></input>
         <input class="modal-input" placeholder="API KEY" value="{{ editKey }}" onchange="onEditKeyChg"></input>
-        <input class="modal-input" placeholder="API Secret（仅讯飞需要）" show="{{ editHasSecret }}"
-               value="{{ editSecret }}" onchange="onEditSecretChg"></input>
         <div class="modal-footer">
           <div class="btn-cancel" @click="showEditPanel = false"><text class="btn-text-cancel">取消</text></div>
           <div class="btn-confirm" @click="saveEdit"><text class="btn-text-confirm">保存</text></div>
@@ -143,13 +160,29 @@
 </template>
 
 <script>
-import { PROVIDER_TEMPLATES, generateImportTemplate } from '../../common/providers.js'
+import { PROVIDER_TEMPLATES, generateImportTemplate, exportCurrentConfig } from '../../common/providers.js'
 import { queryAllBalances, queryBalance, fetchZhipuCodingPlan, fetchSenseNovaUsage } from '../../common/api.js'
-import { parseResponse, formatForDisplay, parseZhipuCpData, parseSenseNovaData } from '../../common/parser.js'
+import { parseResponse, formatForDisplay, parseZhipuCpData, parseSenseNovaData, normalizeCodingPlan, resetTimeParts, timeAgo } from '../../common/parser.js'
 import { loadProviders, saveProviders, loadSnapshot, saveSnapshot } from '../../common/storage.js'
 import prompt from '@system.prompt'
 
 var STATUS_MAP = { ok: '正常', low: '不足', exhausted: '已耗尽', unknown: '未知', error: '错误' }
+
+// Coding Plan 剩余百分比的颜色档位：按卡片上显示的（四舍五入后的）数字分档，≥50 绿，20~50 橙，<20 红（与 web 版一致）
+function remainCls(shown) { return shown >= 50 ? 'cp-ok' : (shown >= 20 ? 'cp-warn' : 'cp-high') }
+// 一个用量窗口的长度（5 小时 / 7 天），用来算「这个窗口还剩多少时间」
+var WIN_5H = 5 * 3600000
+var WIN_7D = 7 * 86400000
+// 重置倒计时着色：按「这个窗口还剩多少比例的时间」分档，和剩余百分比同一套档位
+function resetCls(resetAt, winMs) {
+  if (!resetAt || !winMs) return ''
+  var r = (resetAt - Date.now()) / winMs
+  return r >= 0.5 ? 'cp-ok' : (r >= 0.2 ? 'cp-warn' : 'cp-high')
+}
+// 窗口数据里要有有限的剩余百分比才显示这一行（残缺数据不能显示成 NaN%）
+function hasRemain(w) { return !!w && typeof w.remain === 'number' && isFinite(w.remain) }
+// apiKey / account 统一存字符串
+function asText(v) { return v == null ? '' : String(v) }
 
 var LABEL_MAP = {
   voucher: '代金券', cash: '现金', credit: '授信', chargeBalance: '充值余额',
@@ -168,7 +201,6 @@ export default {
     showAddPanel: false,
     availableTemplates: [],
     addKeyMap: {},
-    addSecretMap: {},
     addChecked: {},
 
     // 导入弹窗
@@ -182,15 +214,13 @@ export default {
     editName: '',
     editEndpoint: '',
     editKey: '',
-    editSecret: '',
     editAccount: '',
-    editHasSecret: false,
+    editSkKey: '',
     editHideEndpoint: false,
     editShowAccount: false,
 
     // 编辑输入缓冲
-    _chgKey: '',
-    _chgSecret: ''
+    _chgKey: ''
   },
 
   computed: {
@@ -217,7 +247,11 @@ export default {
         if (!p.uid) { p.uid = p.id || ('p_' + Date.now() + '_' + i); p.tid = p.id || p.uid }
         else if (!p.tid) p.tid = p.id || p.uid
         if (p.account === undefined) p.account = ''
+        if (p.skKey === undefined) p.skKey = ''
         p.id = p.uid
+        // apiKey 统一成字符串（手改过的旧数据 / 导入时写成数字），否则刷新时 .trim() 会抛错
+        p.apiKey = asText(p.apiKey)
+        delete p.apiSecret  // 旧版本留下的字段，从未参与过请求
       }
       return loadSnapshot()
     }).then(function (snap) {
@@ -260,6 +294,7 @@ export default {
             extraRows: [],
             codingPlan: null,
             sensenovaModels: [],
+            sensenovaPools: [],
             lastUpdate: Date.now()
           })
         }
@@ -278,6 +313,7 @@ export default {
             extraRows: [],
             codingPlan: null,
             sensenovaModels: [],
+            sensenovaPools: [],
             lastUpdate: 0
           })
         }
@@ -356,9 +392,8 @@ export default {
     this.editName = prov.name
     this.editEndpoint = prov.endpoint || ''
     this.editKey = prov.apiKey || ''
-    this.editSecret = prov.apiSecret || ''
     this.editAccount = prov.account || ''
-    this.editHasSecret = prov.authType === 'hmac'
+    this.editSkKey = prov.skKey || ''
     this.editHideEndpoint = (prov.tid === 'sensenova')
     this.editShowAccount = (prov.tid === 'sensenova')
     this.showEditPanel = true
@@ -403,14 +438,13 @@ export default {
       list.push({
         id: tpl.id,
         name: tpl.name,
-        isHmac: tpl.authType === 'hmac',
         isSensenova: tpl.id === 'sensenova',
         checked: false,
         key: '',
-        secret: '',
         customName: tpl.name,
         endpoint: tpl.endpoint,
-        account: ''
+        account: '',
+        skKey: ''
       })
     }
     this.availableTemplates = list
@@ -440,7 +474,7 @@ export default {
   onAddAccountChange: function (e) {
   },
 
-  onAddSecretChange: function (e) {
+  onAddSkKeyChange: function (e) {
   },
 
   confirmAdd: function () {
@@ -474,7 +508,7 @@ export default {
       copy.endpoint = (toAdd[j].endpoint && toAdd[j].endpoint.trim()) || tpl.endpoint
       copy.apiKey = toAdd[j].key
       copy.account = toAdd[j].account || ''
-      copy.apiSecret = toAdd[j].secret || ''
+      copy.skKey = toAdd[j].skKey || ''
       copy.id = copy.uid
       this.providers.push(copy)
     }
@@ -487,7 +521,8 @@ export default {
   // ============ 导入 JSON ============
 
   openImport: function () {
-    this.importText = generateImportTemplate()
+    // 默认填入当前真实配置（带 uid）：原样导入就是原地更新，不会重复追加（与 web 版一致）
+    this.importText = exportCurrentConfig(this.providers)
     this.importError = ''
     this.showImportPanel = true
   },
@@ -525,16 +560,31 @@ export default {
           if (PROVIDER_TEMPLATES[m].id === imp.id) { tpl = PROVIDER_TEMPLATES[m]; break }
         }
         if (tpl) {
-          var copy = JSON.parse(JSON.stringify(tpl))
-          copy.uid = imp.uid || ('p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8))
-          copy.tid = imp.id
-          copy.name = imp.name || tpl.name
-          copy.endpoint = imp.endpoint || tpl.endpoint
-          copy.apiKey = imp.apiKey || ''
-          copy.account = imp.account || ''
-          copy.apiSecret = imp.apiSecret || ''
-          copy.id = copy.uid
-          this.providers.push(copy)
+          // uid 已存在的同模板实例原地更新，否则追加为新实例（与 web 版一致）
+          var inst = null
+          for (var q = 0; q < this.providers.length; q++) {
+            if (imp.uid && this.providers[q].uid === imp.uid && this.providers[q].tid === imp.id) { inst = this.providers[q]; break }
+          }
+          if (!inst) {
+            // 没填 apiKey 的新条目（预置的空模板）不新增，避免累积一堆未启用的实例
+            if (!asText(imp.apiKey).trim()) continue
+            var uidTaken = false
+            for (var r = 0; r < this.providers.length; r++) {
+              if (this.providers[r].uid === imp.uid) uidTaken = true
+            }
+            inst = JSON.parse(JSON.stringify(tpl))
+            inst.uid = (!imp.uid || uidTaken) ? ('p_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)) : imp.uid
+            inst.id = inst.uid
+            this.providers.push(inst)
+          }
+          inst.tid = imp.id
+          // 条目里写了的字段以导入内容为准，没写的保持原值（新实例即模板默认值）；
+          // apiKey / account / skKey 统一成字符串（手改 JSON 时写成数字很常见，原样存进去会让页面崩溃）
+          if (imp.name) inst.name = imp.name
+          if (imp.endpoint) inst.endpoint = imp.endpoint
+          if (imp.apiKey !== undefined) inst.apiKey = asText(imp.apiKey)
+          if (imp.account !== undefined) inst.account = asText(imp.account)
+          if (imp.skKey !== undefined) inst.skKey = asText(imp.skKey)
         }
       }
       saveProviders(this.providers)
@@ -559,12 +609,12 @@ export default {
     this.editKey = e.text || ''
   },
 
-  onEditSecretChg: function (e) {
-    this.editSecret = e.text || ''
-  },
-
   onEditAccountChg: function (e) {
     this.editAccount = e.text || ''
+  },
+
+  onEditSkKeyChg: function (e) {
+    this.editSkKey = e.text || ''
   },
 
   saveEdit: function () {
@@ -573,8 +623,8 @@ export default {
       prov.name = this.editName.trim() || prov.name
       prov.endpoint = this.editEndpoint.trim() || prov.endpoint
       prov.apiKey = this.editKey.trim()
-      prov.apiSecret = this.editSecret ? this.editSecret.trim() : ''
       prov.account = this.editAccount.trim()
+      prov.skKey = this.editSkKey.trim()
       saveProviders(this.providers)
     }
     this.showEditPanel = false
@@ -605,7 +655,7 @@ export default {
 
   _buildCard: function (id, rawData) {
     var prov = this._findProv(id)
-    if (!prov) return { id: id, uid: id, name: id, status: 'unknown', statusLabel: '未知', balanceText: '—', expanded: false, extraRows: [], codingPlan: null, sensenovaModels: [], lastUpdate: 0 }
+    if (!prov) return { id: id, uid: id, name: id, status: 'unknown', statusLabel: '未知', balanceText: '—', expanded: false, extraRows: [], codingPlan: null, sensenovaModels: [], sensenovaPools: [], availableModels: [], snRows: [], lastUpdate: 0 }
     var parsed = parseResponse(rawData, prov.responseMapping)
     var fmt = formatForDisplay(parsed)
     var rows = []
@@ -618,16 +668,21 @@ export default {
         rows.push({ label: LABEL_MAP[key] || key, value: String(val) })
       }
     }
-    // 保留已有的 codingPlan / sensenovaModels 数据（避免余额查询结果覆盖附加数据，与 web 版 buildCard 一致）
+    // 保留已有的 codingPlan / sensenovaModels / sensenovaPools / availableModels 数据（避免余额查询结果覆盖附加数据，与 web 版 buildCard 一致）
     var existingCp = null
     var existingSn = null
+    var existingSnP = null
+    var existingAv = null
     for (var n = 0; n < this.cards.length; n++) {
       if (this.cards[n].uid === id || this.cards[n].id === id) {
         existingCp = this.cards[n].codingPlan
         existingSn = this.cards[n].sensenovaModels
+        existingSnP = this.cards[n].sensenovaPools
+        existingAv = this.cards[n].availableModels
         break
       }
     }
+    var now = Date.now()
     var card = {
       id: id,
       uid: id,
@@ -640,9 +695,13 @@ export default {
       extraRows: rows,
       codingPlan: existingCp,
       sensenovaModels: existingSn || [],
-      lastUpdate: Date.now()
+      sensenovaPools: existingSnP || [],
+      availableModels: existingAv || [],
+      lastUpdate: now,
+      updateText: timeAgo(now)
     }
     this._applyCodingPlanFields(card)
+    this._applySenseNovaFields(card)
     return card
   },
 
@@ -662,49 +721,147 @@ export default {
     })
   },
 
-  // ============ 商汤 SenseNova 各模型余量（与 web 版 querySenseNovaUsage 一致，仅手动 token 模式） ============
+  // ============ 商汤 SenseNova（与 web 版 querySenseNovaUsage 一致，仅手动 token 模式） ============
 
   _querySenseNovaUsage: function (card) {
+    var self = this
     var p = this._findProv(card.uid || card.id)
     if (!p) return Promise.resolve()
-    return fetchSenseNovaUsage(p.account, p.apiKey).then(function (result) {
-      var models = parseSenseNovaData(result.usages, result.models)
-      card.sensenovaModels = models.map(function (m) {
-        return { name: m.name, pct: m.pct, cls: m.pct <= 0 ? 'cp-high' : m.pct <= 20 ? 'cp-warn' : 'cp-ok' }
-      })
-      if (card.sensenovaModels.length) {
-        var minPct = Math.min.apply(null, models.map(function (m) { return m.pct }))
-        card.balanceText = card.sensenovaModels.length + ' 个模型·最低 ' + minPct + '%'
-        card.status = minPct < 20 ? 'low' : 'ok'
-        card.statusLabel = STATUS_MAP[card.status] || '未知'
+    return fetchSenseNovaUsage(p.account, p.apiKey, p.skKey).then(function (result) {
+      // 官方「查询模型列表」拿到的当前可用模型（未填 skKey 或查询失败时为空，不影响积分池）
+      card.availableModels = result.availableModels || []
+      if (result.pools && result.pools.length) {
+        // 新版套餐（tokenplan）：按积分池显示，模型列表来自池数据
+        card.sensenovaPools = result.pools
+        card.sensenovaModels = []
+        var pcts = result.pools.filter(function (pool) { return hasRemain(pool.fiveHour) })
+          .map(function (pool) { return Math.round(pool.fiveHour.remain) })
+        if (pcts.length) {
+          var minPct = Math.min.apply(null, pcts)
+          card.balanceText = result.pools.length + ' 个池·5h 最低 ' + minPct + '%'
+          card.status = minPct < 20 ? 'low' : 'ok'
+          card.statusLabel = STATUS_MAP[card.status] || '未知'
+        } else {
+          card.balanceText = result.pools.length + ' 个池'
+        }
+      } else {
+        // 旧版 coding-plan 套餐回退：各模型 5 小时窗口余量
+        card.sensenovaPools = []
+        var models = parseSenseNovaData(result.usages, result.models)
+        card.sensenovaModels = models.map(function (m) {
+          return { name: m.name, pct: m.pct, cls: m.pct <= 0 ? 'cp-high' : m.pct <= 20 ? 'cp-warn' : 'cp-ok' }
+        })
+        if (card.sensenovaModels.length) {
+          var minPct2 = Math.min.apply(null, models.map(function (m) { return m.pct }))
+          card.balanceText = card.sensenovaModels.length + ' 个模型·最低 ' + minPct2 + '%'
+          card.status = minPct2 < 20 ? 'low' : 'ok'
+          card.statusLabel = STATUS_MAP[card.status] || '未知'
+        }
       }
+      self._applySenseNovaFields(card)
     }).catch(function (e) {
+      // 查询失败清掉旧池/旧模型残留，不能让上一轮的数据一直挂在卡片上
       card.sensenovaModels = []
+      card.sensenovaPools = []
+      card.availableModels = []
       card.status = 'error'
       card.statusLabel = STATUS_MAP['error'] || '错误'
       card.balanceText = (e && e.message) || '查询失败'
+      self._applySenseNovaFields(card)
     })
   },
 
-  // 根据 codingPlan 计算卡片展示字段（5h/7d 用量百分比及颜色档位）
+  // 商汤展示行：新版套餐按积分池（5h/7d 窗口 + 模型列表），旧版回退各模型 5 小时余量（与 web 版渲染一致）。
+  // 池的 modelIds 是池覆盖全集（含已下线模型），所以填了 sk- Key 时池模型行只取与官方「查询模型列表」
+  // 返回的当前可用模型的交集，没归进任何池的可用模型单列「其他模型」；未填时退回显示池内全集
+  _applySenseNovaFields: function (card) {
+    var rows = []
+    var avail = card.availableModels || []
+    var avSet = {}
+    for (var a = 0; a < avail.length; a++) avSet[avail[a]] = true
+    var pools = card.sensenovaPools
+    if (pools && pools.length) {
+      var inPool = {}
+      // 通用积分池的 model_ids 是超集：sensenova-6.8-flash-lite 既在通用池也在 Flash-Lite 积分池。
+      // 一个模型归到覆盖它的最小池（专用池优先）；覆盖范围相同的池都显示，不丢信息（与 web 版一致）。
+      var minCover = {}
+      for (var pi = 0; pi < pools.length; pi++) {
+        var pIds = pools[pi].modelIds || []
+        var cover = pIds.length
+        for (var pk = 0; pk < pIds.length; pk++) {
+          if (minCover[pIds[pk]] === undefined || cover < minCover[pIds[pk]]) minCover[pIds[pk]] = cover
+        }
+      }
+      for (var i = 0; i < pools.length; i++) {
+        var pool = pools[i]
+        // 池名单独一行当标题：池名要 170~208px，跟「剩余 % ◷倒计时」挤在一行时手机上必然折行
+        rows.push({ label: pool.name, text: '', cls: '', time: '', tail: '', timeCls: '', headCls: 'detail-head' })
+        if (hasRemain(pool.fiveHour)) {
+          var p5 = Math.round(pool.fiveHour.remain)
+          var t5 = resetTimeParts(pool.fiveHour.resetAt)
+          rows.push({ label: '5小时剩余:', text: p5 + '%', cls: remainCls(p5), time: t5.num, tail: t5.tail, timeCls: resetCls(pool.fiveHour.resetAt, WIN_5H), headCls: '' })
+        }
+        if (hasRemain(pool.weekly)) {
+          var p7 = Math.round(pool.weekly.remain)
+          var t7 = resetTimeParts(pool.weekly.resetAt)
+          rows.push({ label: '7天剩余:', text: p7 + '%', cls: remainCls(p7), time: t7.num, tail: t7.tail, timeCls: resetCls(pool.weekly.resetAt, WIN_7D), headCls: '' })
+        }
+        var ids = []
+        var poolIds = pool.modelIds || []
+        for (var k = 0; k < poolIds.length; k++) {
+          inPool[poolIds[k]] = true
+          if (minCover[poolIds[k]] === poolIds.length && (!avail.length || avSet[poolIds[k]])) ids.push(poolIds[k])
+        }
+        if (ids.length) rows.push({ label: (avail.length ? '模型' : '池内模型') + '(' + ids.length + '):', text: ids.join(', '), cls: '', time: '', tail: '', timeCls: '', headCls: '' })
+      }
+      var others = []
+      for (var b = 0; b < avail.length; b++) if (!inPool[avail[b]]) others.push(avail[b])
+      if (others.length) rows.push({ label: '其他模型(' + others.length + '):', text: others.join(', '), cls: '', time: '', tail: '', timeCls: '', headCls: '' })
+    } else if (avail.length) {
+      // 旧版套餐（pool-usage 无池）也可能查到官方模型列表，单独一行别丢
+      rows.push({ label: '模型(' + avail.length + '):', text: avail.join(', '), cls: '', time: '', tail: '', timeCls: '', headCls: '' })
+    } else if (card.sensenovaModels && card.sensenovaModels.length) {
+      for (var j = 0; j < card.sensenovaModels.length; j++) {
+        var m = card.sensenovaModels[j]
+        rows.push({ label: m.name + ':', text: m.pct + '%', cls: m.cls, time: '', tail: '', timeCls: '', headCls: '' })
+      }
+    }
+    card.snRows = rows
+  },
+
+  // 根据 codingPlan 计算卡片展示字段（5小时 / 7天窗口的剩余百分比、颜色档位、距重置剩余时间）
   _applyCodingPlanFields: function (card) {
     card.cp5Show = false
     card.cp5Text = ''
     card.cp5Cls = ''
+    card.cp5Time = ''
+    card.cp5Tail = ''
+    card.cp5TimeCls = ''
     card.cp7Show = false
     card.cp7Text = ''
     card.cp7Cls = ''
-    var cp = card.codingPlan
+    card.cp7Time = ''
+    card.cp7Tail = ''
+    card.cp7TimeCls = ''
+    var cp = normalizeCodingPlan(card.codingPlan)  // 旧快照：pct(已用) → remain(剩余)
     if (!cp) return
-    if (cp.fiveHour) {
+    if (hasRemain(cp.fiveHour)) {
+      var t5 = resetTimeParts(cp.fiveHour.resetAt)
       card.cp5Show = true
-      card.cp5Text = Math.round(cp.fiveHour.pct) + '%'
-      card.cp5Cls = cp.fiveHour.pct <= 50 ? 'cp-ok' : (cp.fiveHour.pct <= 80 ? 'cp-warn' : 'cp-high')
+      card.cp5Text = Math.round(cp.fiveHour.remain) + '%'
+      card.cp5Cls = remainCls(Math.round(cp.fiveHour.remain))
+      card.cp5Time = t5.num
+      card.cp5Tail = t5.tail
+      card.cp5TimeCls = resetCls(cp.fiveHour.resetAt, WIN_5H)
     }
-    if (cp.weekly) {
+    if (hasRemain(cp.weekly)) {
+      var t7 = resetTimeParts(cp.weekly.resetAt)
       card.cp7Show = true
-      card.cp7Text = Math.round(cp.weekly.pct) + '%'
-      card.cp7Cls = cp.weekly.pct <= 50 ? 'cp-ok' : (cp.weekly.pct <= 80 ? 'cp-warn' : 'cp-high')
+      card.cp7Text = Math.round(cp.weekly.remain) + '%'
+      card.cp7Cls = remainCls(Math.round(cp.weekly.remain))
+      card.cp7Time = t7.num
+      card.cp7Tail = t7.tail
+      card.cp7TimeCls = resetCls(cp.weekly.resetAt, WIN_7D)
     }
   },
 
@@ -714,7 +871,10 @@ export default {
         cards[i].statusLabel = STATUS_MAP[cards[i].status] || '未知'
       }
       if (!cards[i].extraRows) cards[i].extraRows = []
+      // 更新时间的文案按当前时刻算（快照里存的是 lastUpdate 时间戳）
+      cards[i].updateText = cards[i].lastUpdate > 0 ? timeAgo(cards[i].lastUpdate) : ''
       this._applyCodingPlanFields(cards[i])
+      this._applySenseNovaFields(cards[i])
     }
     this.cards = cards
   }
@@ -763,7 +923,9 @@ export default {
 .card-left { flex-direction: column; }
 .card-name { font-size: 18px; font-weight: bold; color: #1a1a1a; }
 .card-status { font-size: 14px; margin-top: 3px; }
+.card-right { flex-direction: column; align-items: flex-end; }
 .card-balance { font-size: 20px; font-weight: bold; color: #1a1a1a; }
+.card-update { font-size: 14px; color: #888; margin-top: 2px; }
 .status-ok { color: #4caf50; }
 .status-low { color: #ff9800; }
 .status-exhausted { color: #f44336; }
@@ -773,7 +935,13 @@ export default {
 .card-detail { margin-top: 10px; border-top: 1px solid #f0f0f0; padding-top: 10px; flex-direction: column; }
 .detail-row { flex-direction: row; justify-content: space-between; padding: 5px 0; }
 .detail-label { font-size: 17px; color: #888; }
+/* 积分池标题行：池名单独一行，后面的窗口行 / 模型行归到这个池 */
+.detail-head .detail-label { font-weight: 600; color: #333; }
 .detail-value { font-size: 17px; color: #333; }
+/* Coding Plan 行右侧：剩余百分比（着色）+ 距重置剩余时间（灰） */
+.detail-cp { flex-direction: row; align-items: center; flex-shrink: 0; }
+.detail-reset { font-size: 14px; color: #aaa; margin-left: 8px; }
+.detail-time { font-size: 14px; color: #aaa; }
 /* Coding Plan 用量颜色档位（与 web 版 cp-item 一致） */
 .cp-ok { color: #4caf50; }
 .cp-warn { color: #ff9800; }

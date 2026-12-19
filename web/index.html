@@ -62,6 +62,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .detail-item.cp-item .dv.warn{color:#ff9800}
 .detail-item.cp-item .dv.high{color:#f44336}
 .detail-item.cp-item .dt{color:#aaa;white-space:nowrap}
+/* 「剩余 N%」+「◷…后重置」是一个整体：能放进一行就整行放，放不下就整体换到下一行，
+   不在百分比和倒计时之间断开（手机上 17px 字号下很容易正好断在这一处） */
+.detail-item.cp-item .cpv{white-space:nowrap}
+/* 积分池标题独占一行（flex-wrap 下 width:100% 强制换行），池名不再挤到窗口行里 */
+.detail-item.pool-head{width:100%}
+.detail-item.pool-head .dl{color:#333;font-weight:600}
+.detail-item.cp-item .dt-num.ok{color:#4caf50}
+.detail-item.cp-item .dt-num.warn{color:#ff9800}
+.detail-item.cp-item .dt-num.high{color:#f44336}
 .card-btns button{border:none;padding:5px 10px;border-radius:3px;font-size:15px;cursor:pointer;white-space:nowrap}
 .card-btns button:active{opacity:.8}
 .btn-refresh{background:#f0f0f0;color:#555}
@@ -191,6 +200,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
       <input id="editEndpointInput" placeholder="https://api.deepseek.com/user/balance">
       <label class="edit-label" for="editAccountInput" id="editAccountLabel" style="display:none">账户（手机号，仅商汤）</label>
       <input id="editAccountInput" placeholder="手机号" style="display:none">
+      <label class="edit-label" for="editSkKeyInput" id="editSkKeyLabel" style="display:none">sk- Key（可选，查商汤官方模型列表）</label>
+      <input id="editSkKeyInput" placeholder="sk-..." style="display:none">
       <label class="edit-label" for="editKeyInput">API KEY</label>
       <input id="editKeyInput" placeholder="sk-...">
       <div id="editKeyHint" class="add-key-hint" style="display:none">手机号+PIN 自动登录（需代理）；或只填 access_token</div>
@@ -216,6 +227,7 @@ var TEMPLATES = [
   // 商汤 SenseNova：apiKey 填登录后的 access_token（JWT，3小时有效）。
   // access_token 登录 platform.sensenova.cn 后从浏览器 localStorage 的 access_token 项复制。
   // account_id 从 JWT payload 的 ext.tenant_id 解码得到，无需用户手填。
+  // skKey（可选）填控制台创建的 sk- API Key，用于调官方「查询模型列表」接口拿当前可用模型。
   // 余量为各模型 5 小时窗口剩余百分比，需独立查询函数（参考智谱 Coding Plan 模式）。
   {id:'sensenova',name:'商汤 SenseNova',apiKey:'',endpoint:'https://platform.sensenova.cn/lite/console/v1/models',method:'GET',authType:'bearer',responseMapping:{}}
 ]
@@ -276,6 +288,7 @@ function load() {
     if (!p.uid) { p.uid = p.id || ('p_' + Date.now() + '_' + i); p.tid = p.id || p.uid }
     else if (!p.tid) p.tid = p.id || p.uid
     if (p.account === undefined) p.account = ''
+    if (p.skKey === undefined) p.skKey = ''
     // 旧版导入可能把不是字符串的 apiKey 存进来（会让页面崩溃），统一成字符串
     p.apiKey = asText(p.apiKey)
     delete p.apiSecret  // 从未参与过请求，字段已移除，顺手清掉旧数据里的残留
@@ -330,14 +343,56 @@ function renderAll() {
     var cpRow = ''
     if (c.codingPlan) {
       var cpItems = []
-      if (hasRemain(c.codingPlan.fiveHour)) cpItems.push(cpItemHtml('5小时', c.codingPlan.fiveHour))
-      if (hasRemain(c.codingPlan.weekly)) cpItems.push(cpItemHtml('7天', c.codingPlan.weekly))
+      if (hasRemain(c.codingPlan.fiveHour)) cpItems.push(cpItemHtml('5小时', c.codingPlan.fiveHour, WIN_5H))
+      if (hasRemain(c.codingPlan.weekly)) cpItems.push(cpItemHtml('7天', c.codingPlan.weekly, WIN_7D))
       cpRow = cpItems.join('')
     }
 
-    // 商汤各模型 5 小时窗口剩余百分比
+    // 商汤新版套餐：按积分池显示 5 小时 / 7 天窗口余量 + 模型列表。
+    // 池的 modelIds 是池覆盖全集（含已下线模型），所以填了 sk- Key 时池模型行只显示
+    // 官方「查询模型列表」（token.sensenova.cn/v1/models）返回的当前可用模型与池的交集，
+    // 没归进任何池的可用模型单列「其他模型」；未填 sk- Key 时拿不到可用模型名单，
+    // 退回显示池 modelIds 全集，标签用「池内模型」以免说错话。
+    // 通用池是超集（把 Flash-Lite 积分池的模型也列进去），有专门池的模型只归那个池。
+    var snAvail = c.availableModels || []
+    var snAvSet = {}
+    snAvail.forEach(function (id) { snAvSet[id] = true })
+    var snPoolItems = []
     var snRow = ''
-    if (c.sensenovaModels && c.sensenovaModels.length) {
+    if (c.sensenovaPools && c.sensenovaPools.length) {
+      var snInPool = {}
+      // 通用积分池的 model_ids 是超集：sensenova-6.8-flash-lite 既在通用池也在 Flash-Lite 积分池。
+      // 一个模型归到覆盖它的最小池（专用池优先）；覆盖范围相同的池都显示，不丢信息。
+      var snMinCover = {}
+      c.sensenovaPools.forEach(function (pool) {
+        var poolIds = pool.modelIds || []
+        var cover = poolIds.length
+        for (var k = 0; k < poolIds.length; k++) {
+          var id = poolIds[k]
+          if (snMinCover[id] === undefined || cover < snMinCover[id]) snMinCover[id] = cover
+        }
+      })
+      c.sensenovaPools.forEach(function (pool) {
+        // 池名单独一行当标题：池名要 170~208px，跟「剩余 % ◷倒计时」挤在一行时手机上必然折行
+        snPoolItems.push(snPoolHead(pool.name))
+        if (hasRemain(pool.fiveHour)) snPoolItems.push(cpItemHtml('5小时', pool.fiveHour, WIN_5H))
+        if (hasRemain(pool.weekly)) snPoolItems.push(cpItemHtml('7天', pool.weekly, WIN_7D))
+        var ids = []
+        var poolIds = pool.modelIds || []
+        for (var m = 0; m < poolIds.length; m++) {
+          snInPool[poolIds[m]] = true
+          if (snMinCover[poolIds[m]] === poolIds.length && (!snAvail.length || snAvSet[poolIds[m]])) ids.push(poolIds[m])
+        }
+        if (ids.length) snPoolItems.push(snModelItem((snAvail.length ? '模型' : '池内模型') + '(' + ids.length + '):', ids))
+      })
+      var snOthers = snAvail.filter(function (id) { return !snInPool[id] })
+      if (snOthers.length) snPoolItems.push(snModelItem('其他模型(' + snOthers.length + '):', snOthers))
+      snRow = snPoolItems.join('')
+    } else if (snAvail.length) {
+      // 旧版套餐（pool-usage 无池）也可能查到官方模型列表，单独一行别丢
+      snRow = snModelItem('模型(' + snAvail.length + '):', snAvail)
+    } else if (c.sensenovaModels && c.sensenovaModels.length) {
+      // 旧版 coding-plan 套餐（pool-usage 无池时回退）：各模型 5 小时窗口剩余百分比
       var snItems = c.sensenovaModels.map(function(m) {
         var cls = m.pct <= 0 ? 'high' : m.pct <= 20 ? 'warn' : 'ok'
         return '<span class="detail-item"><span class="dl">' + esc(m.name) + ':</span> <span class="dv ' + cls + '">' + m.pct + '%</span></span>'
@@ -360,15 +415,11 @@ function renderAll() {
         (c.lastUpdate ? '<span class="card-update" data-last-update="' + esc(c.lastUpdate) + '">' + timeAgo(c.lastUpdate) + '</span>' : '') +
         '<div class="card-btns">' +
           '<button class="btn-refresh" onclick="event.stopPropagation();refreshOne(\'' + esc(c.id) + '\')">刷新</button>' +
-        '</div>' +
-      '</div>' +
-      '<div class="card-row2">' +
-        ((detailHtml || cpRow || snRow) ? '<div class="card-row2-detail">' + detailHtml + cpRow + snRow + '</div>' : '') +
-        '<div class="card-btns">' +
           '<button class="btn-edit" onclick="event.stopPropagation();editOne(\'' + esc(c.id) + '\')">编辑</button>' +
           '<button class="btn-delete" onclick="event.stopPropagation();deleteOne(\'' + esc(c.id) + '\')">删除</button>' +
         '</div>' +
       '</div>' +
+      ((detailHtml || cpRow || snRow) ? '<div class="card-row2"><div class="card-row2-detail">' + detailHtml + cpRow + snRow + '</div></div>' : '') +
       '</div>'
   }).join('')
 
@@ -465,22 +516,47 @@ function timeAgo(ts) {
   return Math.floor(diff / 86400000) + '天前'
 }
 
-// 一行 Coding Plan 用量：标签 + 剩余百分比（按剩余量着色）+ 距重置剩余时间
-function cpItemHtml(label, w) {
+// 一个用量窗口的长度（5 小时 / 7 天），用来算「这个窗口还剩多少时间」
+var WIN_5H = 5 * 3600000
+var WIN_7D = 7 * 86400000
+
+// 重置倒计时着色：按「这个窗口还剩多少比例的时间」分档，和剩余百分比同一套 ok/warn/high
+function resetCls(resetAt, winMs) {
+  if (!resetAt || !winMs) return ''
+  var r = (resetAt - Date.now()) / winMs
+  return r >= 0.5 ? 'ok' : r >= 0.2 ? 'warn' : 'high'
+}
+
+// 一行 Coding Plan 用量：标签 + 剩余百分比（按剩余量着色）+ 距重置剩余时间（按窗口剩余比例着色）
+function cpItemHtml(label, w, winMs) {
   // 颜色按显示出来的数字（四舍五入后）分档，和用户看到的百分比对得上
   var shown = Math.round(w.remain)
   var cls = shown >= 50 ? 'ok' : shown >= 20 ? 'warn' : 'high'
-  return '<span class="detail-item cp-item"><span class="dl">' + label + '剩余:</span> <span class="dv ' + cls + '">' + shown + '%</span>' +
-    (w.resetAt ? ' <span class="dt" data-reset-at="' + w.resetAt + '">' + resetText(w.resetAt) + '</span>' : '') + '</span>'
+  return '<span class="detail-item cp-item"><span class="dl">' + label + '剩余:</span> <span class="cpv"><span class="dv ' + cls + '">' + shown + '%</span>' +
+    (w.resetAt ? ' ' + resetTimeHtml(w.resetAt, winMs) : '') + '</span></span>'
+}
+// 商汤模型行：「标签 + 逗号分隔的模型列表」
+function snModelItem(label, ids) {
+  return '<span class="detail-item"><span class="dl">' + esc(label) + '</span> <span class="dv">' + esc(ids.join(', ')) + '</span></span>'
+}
+// 积分池标题行：独占一行，把下面的窗口行/模型行归到这个池
+function snPoolHead(name) {
+  return '<span class="detail-item pool-head"><span class="dl">' + esc(name) + '</span></span>'
 }
 // 窗口数据里要有可显示的剩余百分比（残缺的旧数据不显示这一行）
 function hasRemain(w) { return !!w && typeof w.remain === 'number' && isFinite(w.remain) }
 
-// 距重置剩余时间的文案，按当前时间算；已过重置时间的窗口等下次刷新才会拿到新数据
-function resetText(resetAt) {
+// 距重置剩余时间的数字部分，按当前时间算；已过重置时间的窗口等下次刷新才会拿到新数据
+function resetNumText(resetAt) {
   var ms = resetAt - Date.now()
-  if (ms < 60000) return '◷即将重置'   // 最后 1 分钟不再显示「0m后重置」
-  return '◷' + formatRemaining(ms) + '后重置'
+  return ms < 60000 ? '即将重置' : formatRemaining(ms)   // 最后 1 分钟不再显示「0m后重置」
+}
+// 倒计时：只有中间那段时长按窗口剩余比例着色，◷ 图标和「后重置」保持灰色
+function resetTimeHtml(resetAt, winMs) {
+  var num = resetNumText(resetAt)
+  return '<span class="dt"><span class="dt-i">◷</span><span class="dt-num ' + resetCls(resetAt, winMs) +
+    '" data-reset-at="' + resetAt + '" data-win-ms="' + (winMs || 0) + '">' + num + '</span><span class="dt-t">' +
+    (num === '即将重置' ? '' : '后重置') + '</span></span>'
 }
 
 // 相对时间（卡片更新时间、距重置剩余时间）每分钟流动一次：只改文本，不重渲染卡片（避免打断拖拽、重置滚动）
@@ -489,24 +565,56 @@ function updateRelativeTimes() {
   for (var i = 0; i < updated.length; i++) {
     updated[i].textContent = timeAgo(parseInt(updated[i].getAttribute('data-last-update'), 10))
   }
-  var resets = document.querySelectorAll('[data-reset-at]')
-  for (var j = 0; j < resets.length; j++) {
-    resets[j].textContent = resetText(parseInt(resets[j].getAttribute('data-reset-at'), 10))
+  var nums = document.querySelectorAll('[data-reset-at]')
+  for (var j = 0; j < nums.length; j++) {
+    var el = nums[j]
+    var at = parseInt(el.getAttribute('data-reset-at'), 10)
+    var num = resetNumText(at)
+    el.textContent = num
+    // 倒计时颜色跟着剩余比例走（档位可能随时间跨过去）
+    el.className = 'dt-num ' + resetCls(at, parseInt(el.getAttribute('data-win-ms'), 10))
+    var tail = el.nextSibling
+    if (tail && tail.className === 'dt-t') tail.textContent = (num === '即将重置' ? '' : '后重置')
   }
 }
 
 // ==================== Refresh ====================
+var AUTO_REFRESH_MS = 5 * 60 * 1000  // 自动刷新间隔：商汤模型名单、余额等随打开页面/定时自动更新
+var refreshing = false
+var refreshQueued = false
+var lastAutoRefresh = 0
+var proxyReady = false
+
+// 自动刷新入口：代理探测完成后、页面可见才刷；打开页面强制刷，其余按间隔节流。
+// visibilityState 在非浏览器环境为 undefined，视为可见
+function autoRefresh(force) {
+  if (!proxyReady || document.visibilityState === 'hidden') return
+  if (!force && Date.now() - lastAutoRefresh < AUTO_REFRESH_MS) return
+  lastAutoRefresh = Date.now()
+  refreshAll()
+}
+
+// 刷新进行中再触发（手动加卡/导入时恰逢自动刷新）不丢弃：结束后立刻补一次
+function finishRefresh() {
+  refreshing = false
+  if (refreshQueued) { refreshQueued = false; refreshAll() }
+}
+
 function refreshAll() {
+  if (refreshing) { refreshQueued = true; return }  // 自动+手动+切回页面多路触发，避免并发重复请求
   var active = providers.filter(function(p) { return p.apiKey && p.apiKey.trim() })
   if (!active.length) return
 
+  refreshing = true
   document.getElementById('refreshBar').classList.remove('hidden')
   var promises = active.map(function(p) {
     // 商汤无单余额值，跳过标准 callApi（避免用"手机号|PIN"当 Bearer 触发 401），由 querySenseNovaUsage 填充
     if (p.tid === 'sensenova') {
       var exC = cards.find(function(x){return x.uid===p.uid})
       var exSn = exC ? (exC.sensenovaModels||[]) : []
-      return Promise.resolve({ id:p.uid, uid:p.uid, tid:p.tid, name:p.name, status:'unknown', statusLabel:STATUS_MAP['unknown'], balanceText:'—', extraRows:[], sensenovaModels: exSn, lastUpdate:Date.now() })
+      var exSnP = exC ? (exC.sensenovaPools||[]) : []
+      var exAv = exC ? exC.availableModels : null
+      return Promise.resolve({ id:p.uid, uid:p.uid, tid:p.tid, name:p.name, status:'unknown', statusLabel:STATUS_MAP['unknown'], balanceText:'—', extraRows:[], sensenovaModels: exSn, sensenovaPools: exSnP, availableModels: exAv, lastUpdate:Date.now() })
     }
     return callApi(p).then(function(data) { return buildCard(p, data) })
       .catch(function(e) { return { id:p.uid, uid:p.uid, tid:p.tid, name:p.name, status:'error', statusLabel:'错误', balanceText:e.message||'失败', extraRows:[], lastUpdate:Date.now() } })
@@ -530,11 +638,13 @@ function refreshAll() {
         save()
         renderAll()
         document.getElementById('refreshBar').classList.add('hidden')
+        finishRefresh()
       })
     } else {
       save()
       renderAll()
       document.getElementById('refreshBar').classList.add('hidden')
+      finishRefresh()
     }
   })
 }
@@ -546,7 +656,9 @@ function refreshOne(id) {
   if (p.tid === 'sensenova') {
     var exC = cards.find(function(x){return x.uid===id})
     var exSn = exC ? (exC.sensenovaModels||[]) : []
-    var snCard = { id:id, uid:id, tid:'sensenova', name:p.name, status:'unknown', statusLabel:STATUS_MAP['unknown'], balanceText:'—', extraRows:[], sensenovaModels: exSn, lastUpdate:Date.now() }
+    var exSnP = exC ? (exC.sensenovaPools||[]) : []
+    var exAv = exC ? exC.availableModels : null
+    var snCard = { id:id, uid:id, tid:'sensenova', name:p.name, status:'unknown', statusLabel:STATUS_MAP['unknown'], balanceText:'—', extraRows:[], sensenovaModels: exSn, sensenovaPools: exSnP, availableModels: exAv, lastUpdate:Date.now() }
     for (var i = 0; i < cards.length; i++) {
       if (cards[i].uid === id || cards[i].id === id) { cards.splice(i, 1, snCard); break }
     }
@@ -640,6 +752,15 @@ function decodeJwtTenantId(token) {
   } catch(e) { return null }
 }
 
+// 把商汤登录失败的原始 message 翻译成用户能看懂的提示
+function snLoginHint(d, status) {
+  var m = d && d.message ? String(d.message) : ''
+  if (m.indexOf('incorrectUsernameOrPassword') > -1) return '手机号或 PIN 不正确'
+  if (m.indexOf('超时') > -1) return '商汤服务超时'
+  if (m.indexOf('连接中断') > -1) return '商汤服务连接中断'
+  return m ? m.slice(0, 80) : 'HTTP ' + status
+}
+
 function querySenseNovaUsage(card) {
   var p = findProv(card.uid || card.id)
   if (!p || !p.apiKey || !p.apiKey.trim()) return Promise.resolve()
@@ -649,7 +770,7 @@ function querySenseNovaUsage(card) {
   var authPromise
   if (isAuto) {
     if (!proxyUsable) {
-      card.sensenovaModels = null; card.status = 'error'; card.statusLabel = STATUS_MAP['error']
+      card.sensenovaModels = null; card.sensenovaPools = null; card.status = 'error'; card.statusLabel = STATUS_MAP['error']
       card.balanceText = '自动登录需代理（server.js）'
       return Promise.resolve()
     }
@@ -658,50 +779,94 @@ function querySenseNovaUsage(card) {
     authPromise = fetch('api/sensenova/login', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: username, password: password })
-    }).then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
-      .then(function(d) {
+    }).then(function(r) {
+      return r.json().catch(function() { return {} }).then(function(d) {
+        if (!r.ok) throw new Error('登录失败：' + snLoginHint(d, r.status))
         if (!d.access_token) throw new Error(d.message || '登录失败')
         return { token: d.access_token, tenantId: d.tenant_id }
       })
+    })
   } else {
     var tenantId0 = decodeJwtTenantId(key)
     if (!tenantId0) {
-      card.sensenovaModels = null; card.status = 'error'; card.statusLabel = STATUS_MAP['error']; card.balanceText = 'token 格式无效'
+      card.sensenovaModels = null; card.sensenovaPools = null; card.availableModels = null; card.status = 'error'; card.statusLabel = STATUS_MAP['error']; card.balanceText = 'token 格式无效'
       return Promise.resolve()
     }
     authPromise = Promise.resolve({ token: key, tenantId: tenantId0 })
   }
   var authVal, tenantId
-  return authPromise.then(function(auth) {
+  var poolPromise = authPromise.then(function(auth) {
     authVal = 'Bearer ' + auth.token; tenantId = auth.tenantId
-    var modelsUrl = 'https://platform.sensenova.cn/lite/console/v1/models'
-    var modelsReq = proxyUsable
-      ? fetch('api/proxy?url=' + encodeURIComponent(modelsUrl), { headers: { 'X-Auth': authVal } })
-      : fetch(modelsUrl, { headers: { 'Authorization': authVal, 'Accept': 'application/json' } })
-    return modelsReq.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
-  }).then(function(mj) {
-    var modelList = (mj && mj.models) || []
-    if (!modelList.length) { card.sensenovaModels = []; card.balanceText = '0 个模型'; return }
-    var qs = modelList.map(function(m) { return 'model_ids=' + encodeURIComponent(m) }).join('&')
-    var usageUrl = 'https://platform.sensenova.cn/lite/console/v1/user/coding-plan/usages?account_id=' + tenantId + '&' + qs
-    var usageReq = proxyUsable
-      ? fetch('api/proxy?url=' + encodeURIComponent(usageUrl), { headers: { 'X-Auth': authVal } })
-      : fetch(usageUrl, { headers: { 'Authorization': authVal, 'Accept': 'application/json' } })
-    return usageReq.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
-      .then(function(uj) {
-        card.sensenovaModels = parseSenseNovaData(uj, modelList)
-        if (card.sensenovaModels.length) {
-          var minPct = Math.min.apply(null, card.sensenovaModels.map(function(m) { return m.pct }))
-          card.balanceText = card.sensenovaModels.length + ' 个模型·最低 ' + minPct + '%'
-          card.status = minPct < 20 ? 'low' : 'ok'
-          card.statusLabel = STATUS_MAP[card.status]
-        }
+    // 新版套餐（tokenplan）：一次请求拿到当前套餐的积分池、模型列表与 5 小时 / 7 天窗口余量
+    var poolUrl = 'https://platform.sensenova.cn/lite/console/v1/tokenplan/pool-usage'
+    var poolReq = proxyUsable
+      ? fetch('api/proxy?url=' + encodeURIComponent(poolUrl), { headers: { 'X-Auth': authVal } })
+      : fetch(poolUrl, { headers: { 'Authorization': authVal, 'Accept': 'application/json' } })
+    // pool-usage 请求失败（旧套餐账号 404 等）不直接报错，回退旧 coding-plan 流程
+    return poolReq.then(function(r) { if (!r.ok) return null; return r.json().catch(function() { return null }) })
+      .then(function(pj) {
+        var pools = pj ? parseSenseNovaPoolData(pj) : []
+        if (pools.length) { applySenseNovaPools(card, pools); return }
+        // 旧版 coding-plan 套餐回退：先拿模型列表，再查各模型余量
+        var modelsUrl = 'https://platform.sensenova.cn/lite/console/v1/models'
+        var modelsReq = proxyUsable
+          ? fetch('api/proxy?url=' + encodeURIComponent(modelsUrl), { headers: { 'X-Auth': authVal } })
+          : fetch(modelsUrl, { headers: { 'Authorization': authVal, 'Accept': 'application/json' } })
+        return modelsReq.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
+          .then(function(mj) {
+            var modelList = (mj && mj.models) || []
+            if (!modelList.length) { card.sensenovaModels = []; card.sensenovaPools = null; card.balanceText = '0 个模型'; return }
+            var qs = modelList.map(function(m) { return 'model_ids=' + encodeURIComponent(m) }).join('&')
+            var usageUrl = 'https://platform.sensenova.cn/lite/console/v1/user/coding-plan/usages?account_id=' + tenantId + '&' + qs
+            var usageReq = proxyUsable
+              ? fetch('api/proxy?url=' + encodeURIComponent(usageUrl), { headers: { 'X-Auth': authVal } })
+              : fetch(usageUrl, { headers: { 'Authorization': authVal, 'Accept': 'application/json' } })
+            return usageReq.then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json() })
+              .then(function(uj) {
+                card.sensenovaPools = null
+                card.sensenovaModels = parseSenseNovaData(uj, modelList)
+                if (card.sensenovaModels.length) {
+                  var minPct = Math.min.apply(null, card.sensenovaModels.map(function(m) { return m.pct }))
+                  card.balanceText = card.sensenovaModels.length + ' 个模型·最低 ' + minPct + '%'
+                  card.status = minPct < 20 ? 'low' : 'ok'
+                  card.statusLabel = STATUS_MAP[card.status]
+                }
+              })
+          })
       })
+  })
+  return poolPromise.then(function() {
+    // 可用模型：官方「查询模型列表」端点，只认 sk- API Key（OAuth2 JWT 会 401）；
+    // 未填 skKey 或请求失败都不影响积分池数据
+    var skKey = (p.skKey || '').trim()
+    if (!skKey) return null
+    return snFetchModelList(skKey).then(function(ids) { if (ids) card.availableModels = ids })
   }).catch(function(e) {
     card.sensenovaModels = null
+    card.sensenovaPools = null
+    card.availableModels = null
     card.status = 'error'; card.statusLabel = STATUS_MAP['error']
-    card.balanceText = String(e.message || e).indexOf('401') > -1 ? 'token 已失效' : '查询失败'
+    var msg = String(e.message || e)
+    if (msg.indexOf('401') > -1) card.balanceText = 'token 已失效'
+    else if (msg.indexOf('登录失败') === 0) card.balanceText = msg
+    else card.balanceText = '查询失败：' + msg.slice(0, 60)
   })
+}
+
+// 新版套餐数据落到卡片：按池显示，取 5 小时窗口的最低余量做卡片状态
+function applySenseNovaPools(card, pools) {
+  card.sensenovaPools = pools
+  card.sensenovaModels = null  // 新版数据已包含模型列表，清掉旧版残留
+  var pcts = pools.filter(function(pool) { return hasRemain(pool.fiveHour) })
+    .map(function(pool) { return Math.round(pool.fiveHour.remain) })
+  if (pcts.length) {
+    var minPct = Math.min.apply(null, pcts)
+    card.balanceText = pools.length + ' 个池·5h 最低 ' + minPct + '%'
+    card.status = minPct < 20 ? 'low' : 'ok'
+    card.statusLabel = STATUS_MAP[card.status]
+  } else {
+    card.balanceText = pools.length + ' 个池'
+  }
 }
 
 function parseSenseNovaData(json, modelList) {
@@ -710,6 +875,54 @@ function parseSenseNovaData(json, modelList) {
   return modelList.map(function(name) {
     return { name: name, pct: Math.round((Number(map[name]) || 0) * 100) / 100 }
   }).sort(function(a, b) { return a.pct - b.pct })  // 升序：余量低的排前，便于发现快用完的模型
+}
+
+// 新版套餐（tokenplan）：pool-usage 响应 → [{name, modelIds, fiveHour:{remain,resetAt}, weekly:{remain,resetAt}}]
+function parseSenseNovaPoolData(json) {
+  var pools = (json && json.pools) || []
+  return pools.map(function(p) {
+    return {
+      name: p.name || String(p.id || '积分池'),
+      modelIds: (p.model_ids || []).slice(),
+      fiveHour: snPoolWindow(p.window_5h),
+      weekly: snPoolWindow(p.window_7d)
+    }
+  })
+}
+// 窗口字段是字符串形式的数字（"120000"），reset_at 为秒级时间戳，统一成与智谱 CP 一致的毫秒
+function snPoolWindow(w) {
+  if (!w) return null
+  var limit = Number(w.limit), remaining = Number(w.remaining)
+  if (!isFinite(limit) || limit <= 0 || !isFinite(remaining)) return null
+  var resetAt = Number(w.reset_at) || 0
+  if (resetAt && resetAt < 1e12) resetAt *= 1000
+  return { remain: clampRemain(Math.round(remaining / limit * 10000) / 100), resetAt: resetAt }
+}
+
+// 商汤官方「查询模型列表」端点（文档：列出当前可用的模型列表）。
+// 与积分池的 model_ids 不同：这里是真正可调用的模型，不含已下线的；
+// 该端点只认 sk- API Key，OAuth2 access_token(JWT) 会返回 401 Forbidden。
+var SENSENOVA_MODEL_LIST_URL = 'https://token.sensenova.cn/v1/models'
+
+function parseSenseNovaModelList(json) {
+  if (!json || !Array.isArray(json.data)) return null
+  var ids = []
+  for (var i = 0; i < json.data.length; i++) {
+    var id = json.data[i] && json.data[i].id
+    if (id) ids.push(String(id))
+  }
+  return ids.length ? ids : null
+}
+
+// 填了 skKey 才调用；返回 null 表示没拿到（未填 Key / 请求失败 / 列表为空），不影响积分池查询
+function snFetchModelList(skKey) {
+  var req = proxyUsable
+    ? fetch('api/proxy?url=' + encodeURIComponent(SENSENOVA_MODEL_LIST_URL), { headers: { 'X-Auth': 'Bearer ' + skKey } })
+    : fetch(SENSENOVA_MODEL_LIST_URL, { headers: { 'Authorization': 'Bearer ' + skKey, 'Accept': 'application/json' } })
+  return req
+    .then(function(r) { if (!r.ok) return null; return r.json().catch(function() { return null }) })
+    .then(function(j) { return parseSenseNovaModelList(j) })
+    .catch(function() { return null })
 }
 
 function formatRemaining(ms) {
@@ -747,12 +960,14 @@ function buildCard(prov, raw) {
     }
   }
 
-  // 保留已有的 codingPlan / sensenovaModels 数据（避免余额查询结果覆盖附加数据）
+  // 保留已有的 codingPlan / sensenovaModels / sensenovaPools / availableModels 数据（避免余额查询结果覆盖附加数据）
   var existingCard = cards.find(function(c) { return c.uid === prov.uid || c.id === prov.id })
   var existingCp = existingCard ? existingCard.codingPlan : null
   var existingSn = existingCard ? existingCard.sensenovaModels : null
+  var existingSnP = existingCard ? existingCard.sensenovaPools : null
+  var existingAv = existingCard ? existingCard.availableModels : null
 
-  return { id:prov.uid, uid:prov.uid, tid:prov.tid, name:prov.name, status:status, statusLabel:STATUS_MAP[status], balanceText:display, extraRows:rows, lastUpdate:Date.now(), codingPlan: existingCp, sensenovaModels: existingSn }
+  return { id:prov.uid, uid:prov.uid, tid:prov.tid, name:prov.name, status:status, statusLabel:STATUS_MAP[status], balanceText:display, extraRows:rows, lastUpdate:Date.now(), codingPlan: existingCp, sensenovaModels: existingSn, sensenovaPools: existingSnP, availableModels: existingAv }
 }
 
 function getPath(obj, path) {
@@ -782,7 +997,8 @@ function openAdd() {
         '<input id="endpoint-' + t.id + '" placeholder="API 地址" value="' + esc(t.endpoint) + '">' +
         (t.id === 'sensenova' ? '<input id="account-' + t.id + '" placeholder="账户（手机号，自动登录）">' : '') +
         '<input id="key-' + t.id + '" placeholder="' + (t.id === 'sensenova' ? 'PIN 或 access_token' : 'API KEY') + '">' +
-        (t.id === 'sensenova' ? '<div class="add-key-hint">填手机号+PIN 自动登录（需代理）；或只填 access_token</div>' : '') +
+        (t.id === 'sensenova' ? '<input id="skkey-' + t.id + '" placeholder="sk- Key（可选，查官方可用模型）">' : '') +
+        (t.id === 'sensenova' ? '<div class="add-key-hint">填手机号+PIN 自动登录（需代理）；或只填 access_token。sk- Key 填了才显示官方「可用模型」列表</div>' : '') +
       '</div></div>'
   }).join('')
   document.getElementById('addModal').classList.remove('hidden')
@@ -826,6 +1042,8 @@ function confirmAdd() {
     copy.endpoint = (document.getElementById('endpoint-' + tid) || {}).value.trim() || tpl.endpoint
     copy.apiKey = key
     copy.account = (document.getElementById('account-' + tid) || {}).value ? document.getElementById('account-' + tid).value.trim() : ''
+    var skEl = document.getElementById('skkey-' + tid)
+    copy.skKey = skEl ? skEl.value.trim() : ''
     copy.id = copy.uid
     providers.push(copy)
     added = true
@@ -854,7 +1072,7 @@ function clearImport() {
 function exportCurrentConfig() {
   var tpls = TEMPLATES.map(function(t) {
     var copy = JSON.parse(JSON.stringify(t))
-    if (t.id === 'sensenova') copy.account = ''
+    if (t.id === 'sensenova') { copy.account = ''; copy.skKey = '' }
     return copy
   })
   // 已配置的实例（含真实值）优先，未配置的供应商补空模板供参考
@@ -870,6 +1088,7 @@ function exportCurrentConfig() {
         endpoint: p.endpoint,
         apiKey: p.apiKey,
         account: p.account || '',
+        skKey: p.skKey || '',
         method: p.method, authType: p.authType, responseMapping: p.responseMapping
       })
       seenTids[p.tid || p.id] = true
@@ -909,11 +1128,12 @@ function confirmImport() {
       }
       inst.tid = imp.id
       // 条目里写了的字段以导入内容为准，没写的保持原值（新实例即模板默认值）；
-      // apiKey / account 统一成字符串（手改 JSON 时写成数字很常见，原样存进去会让页面崩溃）
+      // apiKey / account / skKey 统一成字符串（手改 JSON 时写成数字很常见，原样存进去会让页面崩溃）
       if (imp.name) inst.name = imp.name
       if (imp.endpoint) inst.endpoint = imp.endpoint
       if (imp.apiKey !== undefined) inst.apiKey = asText(imp.apiKey)
       if (imp.account !== undefined) inst.account = asText(imp.account)
+      if (imp.skKey !== undefined) inst.skKey = asText(imp.skKey)
     })
 
     save(); closePanel('importModal'); refreshAll()
@@ -936,6 +1156,11 @@ function editOne(id) {
   var showAcc = (p.tid === 'sensenova')
   if (accLabel) accLabel.style.display = showAcc ? 'block' : 'none'
   if (accInput) { accInput.style.display = showAcc ? 'block' : 'none'; accInput.value = p.account || '' }
+  // skKey 字段（商汤官方「查询模型列表」用）：仅商汤显示
+  var skLabel = document.getElementById('editSkKeyLabel')
+  var skInput = document.getElementById('editSkKeyInput')
+  if (skLabel) skLabel.style.display = showAcc ? 'block' : 'none'
+  if (skInput) { skInput.style.display = showAcc ? 'block' : 'none'; skInput.value = p.skKey || '' }
   // 商汤查询走独立函数（硬编码 models/usages URL），endpoint 字段无意义，隐藏避免误导
   var epLabel = document.querySelector('label[for="editEndpointInput"]')
   var epInput = document.getElementById('editEndpointInput')
@@ -954,6 +1179,8 @@ function saveEdit() {
   p.apiKey = document.getElementById('editKeyInput').value.trim()
   var accInput = document.getElementById('editAccountInput')
   if (accInput) p.account = accInput.value.trim()
+  var skInput = document.getElementById('editSkKeyInput')
+  if (skInput) p.skKey = skInput.value.trim()
   // 同步更新当前卡片名称，避免刷新前仍显示旧名
   for (var i = 0; i < cards.length; i++) {
     if (cards[i].uid === editProvId || cards[i].id === editProvId) { cards[i].name = p.name; break }
@@ -982,19 +1209,23 @@ document.addEventListener('DOMContentLoaded', function() {
   setInterval(updateRelativeTimes, 60000)
 
   // 先探测代理是否可用（静态部署时自动走直连）。
-  // 仅首次无快照时自动刷新兜底；有快照则显示上次数据与其真实更新时间
-  // （"X分钟/小时/天前"），由用户手动点刷新更新
+  // 有快照也自动刷新：快照先秒显（上面 renderAll 已渲染），新数据回来后原地更新，
+  // 商汤模型名单、各余额与重置时间始终是接口最新值，无需手动点刷新
   detectProxy().then(function() {
-    if (!cards.length && providers.filter(function(p) { return p.apiKey && p.apiKey.trim() }).length) {
-      refreshAll()
-    }
+    proxyReady = true
+    autoRefresh(true)
   })
+
+  // 切回页面（解锁手机回到 PWA / 切回标签页）时：距上次刷新超过间隔就补一次
+  document.addEventListener('visibilitychange', function() { autoRefresh() })
+  // 常驻页面每 5 分钟自动刷新一次（后台时跳过，由上面的 visibilitychange 兜底）
+  setInterval(function() { autoRefresh() }, AUTO_REFRESH_MS)
 
   // Register service worker for PWA
   // 带 ?v= 版本号绕过 GitHub Pages 对 sw.js 的 max-age=600 缓存，
   // 确保 sw.js 改动后浏览器能立即检测更新（改 sw.js 时同步递增此版本号）
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js?v=3').then(function(reg) {
+    navigator.serviceWorker.register('sw.js?v=8').then(function(reg) {
       reg.update()  // 每次加载主动触发 SW 更新检查，及时拿到新版
     }).catch(function() {})
     // 页面加载时若已被 SW 控制，则监听新 SW 接管并自动刷新，

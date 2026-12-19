@@ -1,4 +1,4 @@
-var CACHE_NAME = 'apiusage-v3'
+var CACHE_NAME = 'apiusage-v8'
 
 self.addEventListener('install', function(e) {
   // 立即激活，不必等旧 SW 释放
