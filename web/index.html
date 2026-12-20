@@ -49,20 +49,27 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .card-name{font-size:18px;font-weight:700;color:#1a1a1a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-status{font-size:14px}
 .status-ok{color:#4caf50}.status-low{color:#ff9800}.status-exhausted{color:#f44336}.status-unknown{color:#999}.status-error{color:#f44336}
-.card-balance{font-size:19px;font-weight:700;color:#1a1a1a;white-space:nowrap}
+/* 报错文案可能很长：允许折行（所有宽度都放开，窄屏不再单独写），否则横向撑破卡片；
+   anywhere 连无空格的长串也能断开 */
+.card-balance{font-size:19px;font-weight:700;color:#1a1a1a;white-space:normal;overflow-wrap:anywhere}
 .card-update{font-size:14px;color:#888;white-space:nowrap;flex-shrink:0}
 /* 第2排:详情项(左,可换行)+ 编辑/删除按钮(右),同行呈现 */
 .card-row2{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px;padding-left:26px}
 .card-row2-detail{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:2px 14px}
 .card-btns{display:flex;gap:4px;flex-shrink:0;align-items:flex-start}
-/* 窄屏（手机）：卡名+状态独占第一行，更新时间与按钮折到第二行——
+/* 窄屏（手机）：卡名→删除按钮能放一排就放一排；放不下时才折行——
+   从第一个放不下的项起折到第二排，三个按钮整组靠右，不和前面的内容挤在一排里。
    否则按钮占掉大半宽度，长卡名（如「商汤 SenseNova-138xxxx」）会被挤成好几行 */
 @media (max-width:620px){
   .card-main{flex-wrap:wrap}
-  /* body 的 basis 必须占满把手之外的整行，否则它 basis:0、按钮仍和它挤同一行 */
-  .card-body{flex-basis:calc(100% - 34px)}
-  .card-update{order:3;margin-left:auto}
-  .card-btns{order:4}
+  /* display:contents 把卡名/状态/余额摊平成 card-main 的直接 flex 项：
+     换行判定按各项完整宽度算（不折字、不省略），哪一项放不下就从哪一项起折到第二排。
+     body 的 basis 为 0（flex:1）时 flex 永远不换行——按钮总能挤进去，卡名被压成多行 */
+  .card-body,.card-name-row{display:contents}
+  .card-status{white-space:nowrap}
+  /* 名字再长也和拖拽把手同排（放不下就省略号），不会把把手孤零零留在上一排 */
+  .card-name{max-width:calc(100% - 26px)}
+  .card-btns{margin-left:auto}
 }
 .detail-item{font-size:17px;color:#888}
 .detail-item .dl{color:#888}.detail-item .dv{color:#555;font-weight:500}.detail-item .dv.ok{color:#4caf50}.detail-item .dv.warn{color:#ff9800}.detail-item .dv.high{color:#f44336}
@@ -1232,7 +1239,7 @@ document.addEventListener('DOMContentLoaded', function() {
   // 带 ?v= 版本号绕过 GitHub Pages 对 sw.js 的 max-age=600 缓存，
   // 确保 sw.js 改动后浏览器能立即检测更新（改 sw.js 时同步递增此版本号）
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js?v=9').then(function(reg) {
+    navigator.serviceWorker.register('sw.js?v=11').then(function(reg) {
       reg.update()  // 每次加载主动触发 SW 更新检查，及时拿到新版
     }).catch(function() {})
     // 页面加载时若已被 SW 控制，则监听新 SW 接管并自动刷新，
