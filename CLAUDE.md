@@ -33,11 +33,12 @@ node web/server.js   # 启动 3456 端口：静态托管 web/ + /api/proxy 代�
 
 ### 测试怎么组织的
 
-`test/` 下三个文件对应三块代码，全部在 Node 里跑、不开浏览器：
+`test/` 下四个文件对应四块代码，全部在 Node 里跑、不开浏览器：
 
-- `test/harness.js` — 公共夹具：`loadWeb()` 把 `index.html` 的内联脚本放进带假 DOM / localStorage / fetch 的沙箱执行；`loadQuickApp()` 执行 `index.ux` 的 `<script>`（`@system.*` 用桩替换，可传 `modules` 整体替换 `api.js` 替身），`loadEsmFunctions()` 直接执行 `src/common/*.js` 的源码，`loadModule(relPath, stubs)` 执行带 `import` 的模块（如 `api.js`，import 目标用桩替换）。所以 **`parser.js` / `providers.js` 里不要写 `import` 语句**（用 `loadEsmFunctions()` 读它们的用例会报错），带 import 的逻辑放 `api.js` 用 `loadModule()` 读。
+- `test/harness.js` — 公共夹具：`loadWeb()` 把 `index.html` 的内联脚本放进带假 DOM / localStorage / fetch 的沙箱执行；`loadQuickApp()` 执行 `index.ux` 的 `<script>`（`@system.*` 用桩替换，可传 `modules` 整体替换 `api.js` 替身），`loadEsmFunctions()` 直接执行 `src/common/*.js` 的源码，`loadModule(relPath, stubs)` 执行带 `import` 的模块（如 `api.js`，import 目标用桩替换），`loadServiceWorker()` 执行 `sw.js`（假的 `self` / `caches` / `fetch`）。所以 **`parser.js` / `providers.js` 里不要写 `import` 语句**（用 `loadEsmFunctions()` 读它们的用例会报错），带 import 的逻辑放 `api.js` 用 `loadModule()` 读。
 - `test/web.test.js`、`test/quickapp.test.js` — 同一个行为两边各测一遍（解析、渲染、导入、旧数据迁移），保证双份代码不打架。
 - `test/server.test.js` — 启动真实的 `server.js`（随机端口）验证代理行为；其中一个用例要联网，离线时自动跳过。
+- `test/sw.test.js` — 对真实的 `sw.js` 触发 `fetch` 事件，断言哪些请求它接管、哪些原样放行；请求地址覆盖根路径和 `/apiusage/` 子路径两种部署方式（见下文 service worker 一节）。
 
 ## 架构
 
@@ -105,6 +106,8 @@ node web/server.js   # 启动 3456 端口：静态托管 web/ + /api/proxy 代�
 - **只转发到公网**：`url` 参数指向本机 / 内网 / 链路本地 / 组播等地址时返回 403 `blocked_target`，只接受 http / https。域名目标在**建立连接时**由 `publicOnlyLookup` 校验解析结果（避免「先检查再连接」之间被换成内网地址），直接写 IP 的目标由 `isPublicIp` 校验。`198.18.0.0/15` 故意放行：Clash / mihomo 等 TUN「fake-ip」模式下所有域名都解析到这个网段，拦了供应商请求会全部失败。注意：代理所在的机器自己开着 fake-ip 时，域名全部落进这个放行网段，域名目标就只剩协议限制，内网保护只对直接写 IP 的目标有效。
 - **可选访问令牌**：设置环境变量 `PROXY_TOKEN` 后，没有令牌 cookie 的请求返回 401；其它设备先用 `http://<地址>:<端口>/?token=<令牌>` 打开一次，服务器下发 `apiusage_token` cookie（HttpOnly、SameSite=Strict、30 天）并跳回不带令牌的本站地址。令牌只能用字母、数字、下划线和连字符（要放进 URL），否则进程启动时直接报错退出。不设置时行为与以前一样，局域网内可直接访问。
 
+另外，代理转发的响应一律带 `Cache-Control: no-store`（`proxyRequest` 里的 `respond()`）：同一个代理地址、不同 `X-Auth` 头，响应按账号各不相同，而各种缓存（浏览器 HTTP 缓存、反向代理、CDN）只按地址区分请求、不看请求头，存下来就会拿一张卡的响应去回答另一张卡。商汤各卡的 pool-usage 正是同一个地址、凭据只在请求头里。
+
 ### 5. 数据存储（仅设备本地）
 
 - 快应用：`@system.storage`，key 为 `providers_config`（配置）和 `last_snapshot`（上次查询快照）。
@@ -118,4 +121,4 @@ node web/server.js   # 启动 3456 端口：静态托管 web/ + /api/proxy 代�
 - **商汤自动登录需 server.js**：`/api/sensenova/login` 端点（OAuth2 PKCE + JWE 加密密码）只在 `node web/server.js` 代理模式可用；GitHub Pages 静态模式商汤自动登录不可用（卡片显示「自动登录需代理」），手动 access_token 模式也需代理转发（CORS 实测被拦）。快应用已同步商汤（`fetchSenseNovaUsage` 走 pool-usage 主端点 + 旧流程回退，`@system.fetch` 无 CORS 可直连商汤），但 JWE 自动登录难在快应用实现（需 RSA 库），所以快应用端只有手动 access_token 模式；`sk-` Key 查「可用模型」两端都支持（快应用直接 `@system.fetch` 调 `token.sensenova.cn`，不需要代理）。
 - **web/index.html 是单文件**：HTML/CSS/JS 全部内联，改 web 端只动这一个文件；新增供应商要在文件内同步改 `TEMPLATES`、`LABEL_MAP`、解析与渲染逻辑。
 - **快应用受 manifest 约束**：`src/manifest.json` 声明了 `system.fetch`/`storage`/`clipboard`/`prompt`/`shortcut`/`router` 等 feature 与 `origin: *` 权限；`designWidth: 750`。新增系统接口需在此声明。
-- **service worker（重点踩坑历史）**：`web/sw.js` 的缓存策略必须分两类——**HTML 导航请求用 network-first**（曾经误用 cache-first，把旧 `index.html` 卡死，用户永远拿不到新版），静态资源才用 cache-first；并显式跳过 `/api/`、非 GET、跨域请求（否则会缓存余额响应导致数据不刷新）。修改 sw.js 时务必三件事一起做：① 递增 `CACHE_NAME` 并在 `activate` 里清理旧缓存；② 同步递增 `index.html` 里 `register('sw.js?v=N')` 的版本号——GitHub Pages 对 sw.js 返回 `Cache-Control: max-age=600`，不带版本号浏览器最多 10 分钟检测不到 SW 更新；③ 页面已监听 `controllerchange` 自动 reload，让用户无感拿到新版。若用户浏览器被旧 SW 卡死，访问 `/web/unregister.html`（新 URL，旧 SW 的 cache-first 未命中 → 回退网络加载该页）可注销全部 SW + 清空缓存后跳回主页恢复。
+- **service worker（重点踩坑历史）**：`web/sw.js` 的缓存策略必须分两类——**HTML 导航请求用 network-first**（曾经误用 cache-first，把旧 `index.html` 卡死，用户永远拿不到新版），图标 / 字体 / `manifest.json` 这类静态资源才用 cache-first（`STATIC_ASSET` 白名单）；其余请求一律不接管（不调用 `respondWith`，原样交给浏览器）：非 GET、跨域、**API 请求**，以及白名单以外的同源 GET。**API 请求的判断必须看路径结尾、不能只看开头**（`API_PATH`：结尾是 `/api/<名字>`）：页面用相对地址 `api/proxy` 调接口，部署在子路径下时路径是 `/apiusage/api/proxy`。曾经写成 `pathname.indexOf('/api/') === 0`，只认以 `/api/` 开头，于是挂在 `/apiusage/` 下的线上部署里代理请求被当成静态资源 cache-first 缓存——缓存只按地址区分、不看 `X-Auth`，商汤各卡的 pool-usage 又是同一个地址，结果一张卡的数据显示到了另一张卡上，其它供应商的余额则冻结到下次换缓存名；本机根路径部署（`node web/server.js`）不复现，所以只在本机验证发现不了，`test/sw.test.js` 覆盖了子路径部署，改 sw.js 必跑。修改 sw.js 时务必三件事一起做：① 递增 `CACHE_NAME` 并在 `activate` 里清理旧缓存；② 同步递增 `index.html` 里 `register('sw.js?v=N')` 的版本号——GitHub Pages 对 sw.js 返回 `Cache-Control: max-age=600`，不带版本号浏览器最多 10 分钟检测不到 SW 更新；③ 页面已监听 `controllerchange` 自动 reload，让用户无感拿到新版。若用户浏览器被旧 SW 卡死，访问 `/web/unregister.html`（新 URL，旧 SW 的 cache-first 未命中 → 回退网络加载该页）可注销全部 SW + 清空缓存后跳回主页恢复。

@@ -1,4 +1,4 @@
-var CACHE_NAME = 'apiusage-v11'
+var CACHE_NAME = 'apiusage-v12'
 
 self.addEventListener('install', function(e) {
   // 立即激活，不必等旧 SW 释放
@@ -20,10 +20,18 @@ self.addEventListener('activate', function(e) {
   )
 })
 
+// 页面调用代理 / 登录接口用的相对地址是「页面所在目录/api/…」，所以看路径的结尾而不是开头：
+// 部署在子路径下时地址是 /apiusage/api/proxy，不以 /api/ 开头（曾经只判断开头，这些请求被当成
+// 静态资源缓存住：商汤各卡的积分池查询是同一个地址，一张卡的数据被显示到了另一张卡上）
+var API_PATH = /\/api\/[^/]+$/
+// 只有图标、字体、manifest 才当静态资源缓存
+var STATIC_ASSET = /\.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf)$|\/manifest\.json$/
+
 self.addEventListener('fetch', function(e) {
   var url = new URL(e.request.url)
-  // 非 GET、跨域、API 请求一律不缓存，保证余额实时查询
-  if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.indexOf('/api/') === 0) {
+  // API 请求、非 GET、跨域请求一律不接管，保证余额实时查询。
+  // API 响应按账号各不相同而凭据只在请求头里，缓存却只按地址区分，一旦缓存就会串数据
+  if (e.request.method !== 'GET' || url.origin !== location.origin || API_PATH.test(url.pathname)) {
     return
   }
 
@@ -47,7 +55,9 @@ self.addEventListener('fetch', function(e) {
     return
   }
 
-  // 其他静态资源（图标等）：cache-first，提速
+  // 图标、manifest 这类静态资源：cache-first，提速。
+  // 其它请求（页面里 fetch() 的同源数据等）不接管、不缓存，每次都走网络
+  if (!STATIC_ASSET.test(url.pathname)) return
   e.respondWith(
     caches.match(e.request).then(function(cached) {
       return cached || fetch(e.request).then(function(resp) {

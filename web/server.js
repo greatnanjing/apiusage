@@ -157,7 +157,9 @@ function proxyRequest(req, res, url) {
   function respond(status, body) {
     if (responded) return
     responded = true
-    res.writeHead(status, { 'Content-Type': 'application/json' })
+    // 同一个代理地址、不同 X-Auth 头，响应按账号各不相同，而各种缓存只按地址区分请求：
+    // 明确声明不可存储，免得被浏览器 HTTP 缓存 / 反向代理 / CDN 留下，拿去回答另一张卡的请求
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
     res.end(body)
   }
 
